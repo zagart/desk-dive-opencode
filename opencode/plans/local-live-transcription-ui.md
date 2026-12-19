@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** Blocks 1–5 and 7–10 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
+**Status:** Blocks 1–5 and 7–12 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -30,11 +30,13 @@
 **Standing directive:** Implement the plan in the next session; owner does the final desktop click-through.
 **Owner follow-up (2026-12-19):** Add an optional WhisperLiveKit install bootstrap batch that creates a venv and pip-installs WLK from git main when missing (Block 7); no change to auto-manage control or launcher-only control.
 **Owner feedback from Block 6 (2026-12-19):** The live transcription model (`whisper-1`) had to be retyped after saving/reopening; restore saved live source, model, and endpoint selections (and desktop selection when available) on launcher startup (Block 8).
+**Owner feedback (2026-12-19):** START_HERE.md must not require typing terminal commands (e.g. `git clone`, `cargo build`); every action must have a web/GitHub click path or a provided batch file, adding missing batch helpers (Block 12).
+**Owner follow-up (2026-12-19):** Add a non-technical, self-serve guide for trying the fork from GitHub, with clear usage limitations (Block 11).
 **Owner follow-up (2026-12-19):** Add a launcher microphone selector with a live input-level (noise) readout so the user can tell whether the voice input device is working, and pass the selected device to DeskDive (Blocks 9–10). This authorizes one small isolated upstream DeskDive patch in `src/audio/native.rs` to honor the selected input device name via `DESKDIVE_INPUT_DEVICE`; no other upstream edits.
 
 ## Summary
 
-10 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block + 1 owner-feedback restore-on-startup fix block + 2 owner-follow-up microphone selector/level blocks (tiny upstream DeskDive input-device env patch + launcher mic panel) delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change except the small isolated `src/audio/native.rs` input-device patch in Block 9.
+12 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block + 1 owner-feedback restore-on-startup fix block + 2 owner-follow-up microphone selector/level blocks (tiny upstream DeskDive input-device env patch + launcher mic panel) + 1 owner-follow-up beginner guide block + 1 owner-feedback no-terminal guide/helper block delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change except the small isolated `src/audio/native.rs` input-device patch in Block 9.
 
 ## Delegation
 
@@ -62,6 +64,8 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 8 — subagent — done — commit `fix(launcher): restore saved live selections on startup` — Verify green
 - Block 9 — subagent — done — commit `feat(audio): honor DESKDIVE_INPUT_DEVICE input selection` — Verify `cargo test --locked --lib audio` and `cargo fmt --all -- --check` green
 - Block 10 — subagent — done — commit `feat(launcher): add microphone selector and live input level monitor` — Verify green (cpal 0.18.2 added)
+- Block 11 — subagent — done — commit `docs(opencode): add beginner-friendly start-here guide` — Verify `git diff --check` and relative-link/path checks green
+- Block 12 — subagent — done — amended into commit `docs(opencode): add beginner-friendly start-here guide` — Verify build-deskdive.bat and click-only guide checks green
 
 ## Shape reference
 
@@ -270,3 +274,41 @@ Update the review screen/save report to show the server plan/status and log loca
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy; launcher feature integrates with the Block 9 env contract.
 **Records:** none — fork has no record system; usage/thresholds documented in `opencode/README.md`.
 **Commit:** `feat(launcher): add microphone selector and live input level monitor`
+
+#### Block 11: Beginner-friendly GitHub user guide (owner follow-up)
+
+**Status:** completed
+**Delegate:** subagent
+**Scope:** Create a plain-language self-serve guide `opencode/START_HERE.md` for a non-technical person to try this fork from GitHub: what it is, what they need, how to download the `opencode` branch (the fork's work is on branch `opencode`, not default `main`), first-run launch (Windows `opencode\launcher\launch.bat`, auto-build via Rust/rustup if needed, DeskDive binary requirement), wizard walkthrough (OpenCode key, desktop model, live source, Local live transcription, WLK Auto-detect / optional `install-wlk.bat`, CPU env override `CUDA_VISIBLE_DEVICES=-1`, Microphone selector + live level test, Test/Start/Stop, Save only / Save & launch Agent session / Daemon start), what to expect and limitations (no packaged installer/release yet; OpenCode live `gpt-live-1.1` disabled pending `openai-live`; local live transcription is STT input only with text replies, no TTS; WLK install needs Python 3 + Git + network from git main; Windows primary; daemon keeps old mic until restarted; CPU latency vs GPU unverified; what is never stored — API keys/credentials stay in DeskDive store; no secrets in launcher state), troubleshooting in plain language, and where to get help/report issues. Link it from the top of `opencode/README.md` and mention it in `opencode/HANDOVER.md`.
+**Process:** none — one-off
+**Requires:** Blocks 1–5, 7–10
+**Blocked by:** none
+**Write scope:** `opencode/START_HERE.md` (new), `opencode/README.md`, `opencode/HANDOVER.md`
+**Context:** `opencode/README.md`, `opencode/HANDOVER.md`, `opencode/plans/local-live-transcription-ui.md`; repo facts: fork is `github.com/zagart/desk-dive-opencode`, default branch is `main` (upstream mirror) while fork work/commits live on branch `opencode`, `gh release list` shows no GitHub Releases (so no prebuilt installer/download yet), `opencode/launcher/launch.bat` builds the launcher if missing (needs Rust 1.95+ and disk space) and opens the GUI, DeskDive lookup order (`DESKDIVE_BIN`, sibling, PATH; launch.bat defaults to installed `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe` if present), `opencode/launcher/install-wlk.bat` optional WLK venv bootstrap, `opencode/launcher/install-desktop-shortcut.ps1`, microphone selector/level thresholds and `DESKDIVE_INPUT_DEVICE`, live-talk limitations/matrix, pricing note (OpenCode Console balance vs Go allowance), tests/verification summary.
+**Tasks:**
+1. Write `opencode/START_HERE.md` in friendly, non-technical language: short "Is this for me?" intro, "What you need", numbered "Try it in 10 minutes" steps with copy-paste commands (Windows-first, brief note for Linux/macOS), "What you should see", "What works and what doesn't yet" limitations table/bullets, privacy/secrets note, troubleshooting (no mic signal, WLK missing, CUDA error -> `CUDA_VISIBLE_DEVICES=-1`, port in use, Whisper said something wrong / ignored chatter, slow first start / CPU latency), "Where to ask/get help" (GitHub issues on fork). Use relative links to `README.md` and `launch.bat` etc.; never hardcode `D:\Repositories\...` or personal `C:\Users\Zagart` paths (use placeholders like `<repo>`, `%USERPROFILE%`).
+2. Add a clear link at the top of `opencode/README.md` and a mention in `opencode/HANDOVER.md`.
+3. Verify: check the markdown renders sensibly, relative links resolve, no secrets/personal absolute paths; run `git diff --check`.
+**Verify:** `git diff --check`; confirm no absolute personal paths (`Zagart`, `D:\Repositories`) in the new/edited docs; report exact checks.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (docs under `opencode/` only; no upstream root docs changes).
+**Records:** none — fork has no record system; the guide is living documentation.
+**Commit:** `docs(opencode): add beginner-friendly start-here guide`
+
+#### Block 12: No-terminal START_HERE rewrite and DeskDive build helper (owner feedback)
+
+**Status:** completed
+**Delegate:** subagent
+**Scope:** Rewrite `opencode/START_HERE.md` as a Windows-only click guide with no terminal commands or copy-paste command blocks: every action uses either a provided batch/helper or a web/GitHub click path (GitHub branch `opencode` -> Code -> Download ZIP or direct archive URL; rustup.rs installer; provided `build-deskdive.bat` + `launch.bat`; `install-wlk.bat`; browser installers for Python 3 from python.org and Git from git-scm.com). Add `opencode/launcher/build-deskdive.bat` (new) that builds the fork's DeskDive release binary with a double-click: resolves repo root relative to `%~dp0`, checks `cargo` with a clear message + https://rustup.rs link when missing, runs `cargo build --release --locked --bin deskdive` from repo root, verifies `target\release\deskdive.exe`, prints next step (double-click `launch.bat`), keeps the window open for double-click use via `pause` unless `--no-pause` is passed, non-zero exit codes on failure. **Correct platform claims honestly:** Windows 10/11 is the only tested/supported platform for this fork's launcher and helpers; remove claims that Linux/macOS work, remove the Linux/macOS how-to and shell blocks, and state that Linux/macOS are untested/unsupported for this fork (no .bat helpers; launcher build unverified there; `DESKDIVE_INPUT_DEVICE` microphone selection is only implemented in DeskDive's Windows/macOS native audio backend, not Linux's `arecord`/`aplay` backend). Update `opencode/README.md` and `opencode/HANDOVER.md` for the new helper, no-terminal guide, and corrected platform claims. Owner directive: these changes will be amended into the previous guide commit by the coordinator (executor still does not commit).
+**Process:** none — one-off
+**Requires:** Block 11
+**Blocked by:** none
+**Write scope:** `opencode/START_HERE.md`, `opencode/launcher/build-deskdive.bat` (new), `opencode/README.md`, `opencode/HANDOVER.md`
+**Context:** `opencode/START_HERE.md` (current guide contains forbidden command blocks: `git clone`, `git switch`, `cargo build`, `set DESKDIVE_BIN`, `set CARGO_TARGET_DIR`, `powershell -File ...`, `opencode\launcher\install-wlk.bat` typed in console, Linux/macOS shell blocks, manual pip/wlk commands, `deskdive credential set` syntax); `opencode/launcher/launch.bat` (builds launcher if missing, sets DESKDIVE_BIN precedence target\release then target\debug then `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe`, auto-creates Desktop shortcut if missing); `opencode/launcher/install-wlk.bat` (optional WLK bootstrap; needs Python 3 + Git + network; can be double-clicked but output closes — consider guide wording); `opencode/README.md` (line ~38 claims Windows/Linux/macOS desktop support; line ~40 mentions Linux ALSA; microphone/troubleshooting mentions Linux); `opencode/HANDOVER.md`; `src/audio/mod.rs` (`native` module cfg is `macos`/`windows` only; Linux uses `linux.rs`); `src/audio/linux.rs` (`LinuxAudio` uses external `arecord`/`aplay`, ignores `DESKDIVE_INPUT_DEVICE`); `src/audio/native.rs` (Block 9 `DESKDIVE_INPUT_DEVICE` patch only applies to macOS/Windows); upstream DeskDive has GitHub Release v0.4.0 assets (`deskdive-x86_64-pc-windows-msvc.zip`), but the fork's patches for OpenCode transport and realtime transcription live in this repo's `src/`, so a fork-built `target\release\deskdive.exe` is the correct binary (launch.bat prefers it over an installed upstream binary). Repo facts: work is on branch `opencode` (default branch `main` is upstream mirror), direct ZIP URL `https://github.com/zagart/desk-dive-opencode/archive/refs/heads/opencode.zip` works in a browser; no fork GitHub Releases exist yet; this fork's launcher/helpers were only built and tested on Windows.
+**Tasks:**
+1. Add `opencode/launcher/build-deskdive.bat`: ASCII-safe, relative paths only, runs from double-click or cmd; checks cargo; builds `cargo build --release --locked --bin deskdive` from repo root; verifies `target\release\deskdive.exe`; prints friendly success/next steps and clear failures; `pause` only when interactive unless `--no-pause`; exit codes.
+2. Rewrite `opencode/START_HERE.md` to be click-only for Windows: browser download steps for branch `opencode` ZIP (URL + GitHub UI path), rustup.rs installer, double-click `build-deskdive.bat`, double-click `launch.bat` (auto builds launcher + creates Desktop shortcut), browser installers for Python/Git if using `install-wlk.bat`, UI-only wizard instructions (no code/shell command blocks or terminal prompts at all; settings like `CUDA_VISIBLE_DEVICES=-1` described as text to type into the panel field, not a terminal command), limitations, privacy, troubleshooting with click paths/README links, help links. Remove Linux/macOS how-to and all shell/PowerShell/bat blocks; state plainly that this fork's launcher/helpers are Windows-only and Linux/macOS are untested/unsupported.
+3. Update README/HANDOVER pointers for `build-deskdive.bat` and the click-only guide; correct README platform requirement and Linux microphone notes to say Windows is the tested/supported platform, Linux/macOS untested/unsupported, and `DESKDIVE_INPUT_DEVICE` is not implemented by DeskDive's Linux `arecord`/`aplay` audio backend.
+**Verify:** test `build-deskdive.bat --no-pause` (build may take several minutes; verify `target\release\deskdive.exe` appears) and its no-cargo/missing-cargo error path if testable; check `START_HERE.md` has zero fenced command blocks (no ```bat/sh/powershell blocks; no `git clone`, `cargo build`, `set `, `pip install`, `wlk serve` terminal instructions); personal-path check (`Zagart`, `D:\Repositories`, `C:\Users\Zagart` except repo URL) and `git diff --check`. Report exact commands/results.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (docs under `opencode/`, additive batch helper under `opencode/launcher/`; no upstream edits).
+**Records:** none — fork has no record system; the guide is living documentation.
+**Commit:** `docs(opencode): add beginner-friendly start-here guide` (amended per owner directive)

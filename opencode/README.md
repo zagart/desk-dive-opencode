@@ -1,12 +1,14 @@
 # DeskDive + OpenCode fork
 
+> **New here? Start with [START_HERE.md](START_HERE.md)** — a click-only Windows guide to trying this fork from GitHub (no commands to type). Everything below is the detailed technical reference.
+
 This branch (`opencode`) is an additive fork of [`lymvista/DeskDive`](https://github.com/lymvista/DeskDive) that adds a small standalone onboarding launcher for OpenCode users:
 
 - **`opencode/launcher/`**: a Rust + egui/eframe desktop wizard that validates an OpenCode API key, chooses an OpenCode desktop model and an explicit live-talk source/model, selects and test-monitors a microphone, then saves DeskDive config + credentials through the DeskDive CLI and launches DeskDive.
 - **Isolated upstream patches**:
   - `src/models/brain/transport.rs`: requests to `https://opencode.ai/inference/...` and `/zen/...` send `x-opencode-session: deskdive-<uuid>` and `User-Agent: deskdive-opencode/<version>`, which OpenCode Go requires for routing/prompt caching. Unit test: `opencode_inference_endpoints_send_a_session_id_and_client_user_agent`.
   - `src/models/wire/realtime.rs`: OpenAI Realtime transcription sessions no longer emit `response.create` when server VAD stops speech. Peers such as WhisperLiveKit reject that event as `unsupported_event` and DeskDive treats the resulting error as fatal. Tests in `tests/realtime_suite.rs`: `standalone_realtime_speech_streams_server_vad_without_creating_a_model_response` (mock peer) and the ignored `real_whisperlivekit_speech_streams_partials_and_final` (real WhisperLiveKit).
-  - `src/audio/native.rs` (committed as `cc3f079`): optional `DESKDIVE_INPUT_DEVICE` environment variable selects an input device by trimmed, exact, case-insensitive name; unset/blank uses the system default; a missing named device returns `Configured input device not found: <name>. Available input devices: ...`. Unit tests cover trimmed/case-insensitive/Unicode matching, missing names, and Xrun/device-loss error handling.
+  - `src/audio/native.rs` (committed as `cc3f079`): compiled only for `macos`/`windows` (`src/audio/mod.rs`); optional `DESKDIVE_INPUT_DEVICE` environment variable selects an input device by trimmed, exact, case-insensitive name; unset/blank uses the system default; a missing named device returns `Configured input device not found: <name>. Available input devices: ...`. Unit tests cover trimmed/case-insensitive/Unicode matching, missing names, and Xrun/device-loss error handling. Linux uses `src/audio/linux.rs` (external `arecord`/`aplay`) and does not implement `DESKDIVE_INPUT_DEVICE`.
 
 Everything else stays under `opencode/`; upstream root files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, `src/audio/native.rs`, and `tests/realtime_suite.rs`.
 
@@ -32,10 +34,10 @@ The launcher is its own Cargo project (`[workspace]` in `opencode/launcher/Cargo
 
 ### Requirements and build
 
+- **Windows 10/11 is the only tested and supported platform for this fork's launcher and `.bat` helpers.** Linux and macOS are untested/unsupported for this fork: there are no `.bat` helpers for them, the launcher build/run has not been verified there, and DeskDive's Linux audio backend uses external `arecord`/`aplay` and ignores `DESKDIVE_INPUT_DEVICE` (see "Microphone selection and live input-level test").
 - Rust **1.95+** (eframe/egui 0.38.1 requires it; verified with Rust 1.97.1)
-- Windows, Linux, or macOS desktop with a windowing environment
-- A built DeskDive binary that supports the v1 config format (`deskdive` from this fork or upstream v0.4+)
-- The launcher uses `cpal = "0.18.2"` (same version as DeskDive) for microphone selection and the live level test. On Windows/macOS it needs no extra audio packages; on Linux it uses cpal's ALSA host, so ALSA development headers (`alsa.pc`) are needed to build.
+- A built DeskDive binary that supports the v1 config format (`deskdive` from this fork or upstream v0.4+); on Windows use `build-deskdive.bat` to build this fork's binary (see below)
+- The launcher uses `cpal = "0.18.2"` (same version as DeskDive) for microphone selection and the live level test. On Windows it needs no extra audio packages. The dependency still resolves cpal's platform host on other systems (on Linux, cpal's ALSA host needs ALSA development headers, `alsa.pc`, at build time), but Linux/macOS builds are untested/unsupported for this fork.
 
 ```sh
 cd opencode/launcher
@@ -53,6 +55,8 @@ On Windows you can also double-click **`opencode\launcher\launch.bat`** (or run 
 - builds the release launcher automatically on first run (with `--locked`) and opens the GUI;
 - creates a Desktop shortcut on first run if missing (via `install-desktop-shortcut.ps1`, relative to the script);
 - if `DESKDIVE_BIN` is not already set, points it at this fork's built `target\release\deskdive.exe`, then `target\debug\deskdive.exe`, then `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe` if present.
+
+On Windows, build this fork's DeskDive release binary by double-clicking **`opencode\launcher\build-deskdive.bat`** (or run it from `cmd`). It resolves the repo root relative to its own folder (`opencode\launcher\..\..`), checks `cargo` (printing a clear message and <https://rustup.rs> when missing), runs `cargo build --release --locked --bin deskdive` from the repo root, verifies `target\release\deskdive.exe`, prints the next step (double-click `launch.bat`), and exits non-zero with a clear message on failure (preserving Cargo's exit code when the build fails). It pauses at the end for double-click/`cmd /c` use unless `--no-pause` is passed; when invoked from an already-open `cmd` window it exits without pausing. `--help` prints usage, and unknown arguments exit `1`. Build it before `launch.bat` so the launcher picks the fork-built `target\release\deskdive.exe` ahead of any installed upstream binary. The fork has no GitHub Releases yet; upstream DeskDive v0.4.0 release assets exist, but they do not contain this fork's OpenCode transport, realtime-transcription, or assistant microphone-selection patches, so the fork-built `target\release\deskdive.exe` is the correct binary.
 
 Set `DESKDIVE_BIN` before running the `.bat` (or the GUI) to override the DeskDive binary. If the release build needs a different drive, set `CARGO_TARGET_DIR` first (for example `set CARGO_TARGET_DIR=D:\build\launcher-target`), then run `launch.bat`.
 
@@ -82,7 +86,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
    - **Local compatible realtime** — required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1/realtime`), optional API key.
    - **Local compatible STT** — required model + http/https endpoint (hint `http://127.0.0.1:8080/v1`, `whisper-1` style), optional API key. Voice input feeds the OpenCode desktop model; there are no spoken replies upstream.
    - **Local live transcription (WebSocket)** — speech-only OpenAI Realtime-compatible transcription server (for example WhisperLiveKit). Required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1`), optional API key. Streaming partials feed the OpenCode desktop model through the desktop speech route; there are no spoken replies upstream. The **Local WhisperLiveKit server** panel below it can auto-detect, test, start, and stop a WLK process for that endpoint; see "Local live transcription with WhisperLiveKit".
-   - **Microphone** — shown whenever a live source other than **None** is selected (including Local STT and Local live transcription). Pick **System default** (shows the resolved default input device name when available) or a named input device (with **Refresh**), optionally **Start test** / **Stop test** for a live RMS/peak dBFS level meter and status, and see device/stream errors inline. A named choice is persisted as `[audio] input_device` in launcher state (no secrets) and passed to DeskDive launches via `DESKDIVE_INPUT_DEVICE`; see "Microphone selection and live input-level test".
+   - **Microphone** — shown whenever a live source other than **None** is selected (including Local STT and Local live transcription). Pick **System default** (shows the resolved default input device name when available) or a named input device (with **Refresh**), optionally **Start test** / **Stop test** for a live RMS/peak dBFS level meter and status, and see device/stream errors inline. A named choice is persisted as `[audio] input_device` in launcher state (no secrets) and passed to DeskDive launches via `DESKDIVE_INPUT_DEVICE`; see "Microphone selection and live input-level test". DeskDive honors `DESKDIVE_INPUT_DEVICE` only in its native Windows/macOS audio backend; the Linux `arecord`/`aplay` backend ignores it.
 3. **Review, save and launch** — shows the exact selection, endpoints, config/state paths, credential names (never values), input device, and launch target:
    - Open DeskDive console (`ui`) with the desktop config
    - Start agent session (`run`) with the desktop config (uses local STT if selected)
@@ -133,6 +137,8 @@ Pricing/billing notes:
 
 The launcher's Step 2 **Microphone** section appears whenever a live source other than **None** is selected. It lets you choose the input device used by DeskDive and verify that voice input is actually reaching the microphone.
 
+**Platform note:** the launcher and `.bat` helpers are tested/supported on Windows 10/11 only; Linux/macOS are untested/unsupported for this fork. `DESKDIVE_INPUT_DEVICE` is implemented only in DeskDive's native audio backend (`src/audio/native.rs`, compiled for `macos`/`windows`; see `src/audio/mod.rs`). On Linux, `LinuxAudio` (`src/audio/linux.rs`) captures and plays through external `arecord`/`aplay` processes and does not read `DESKDIVE_INPUT_DEVICE`, so a named device chosen in the launcher has no effect on Linux DeskDive launches.
+
 #### Selector and persisted device
 
 - The first entry is **System default**; when the OS default input device resolves, it is shown as `System default — <resolved device name>`.
@@ -151,7 +157,7 @@ The launcher's Step 2 **Microphone** section appears whenever a live source othe
   - System default → `DESKDIVE_INPUT_DEVICE` is removed (`env_remove`), even if the parent environment had it set;
   - **Save only** never launches and only persists the selection.
 
-  DeskDive trims and matches the value case-insensitively against device names. A missing device fails with `Configured input device not found: <name>. Available input devices: ...` (inline on launch).
+  DeskDive's native Windows/macOS audio backend is the only implementation that reads `DESKDIVE_INPUT_DEVICE`; the Linux `arecord`/`aplay` backend ignores it. DeskDive trims and matches the value case-insensitively against device names. A missing device fails with `Configured input device not found: <name>. Available input devices: ...` (inline on launch).
 - **Daemon start:** the environment variable is passed to a newly started daemon. An already-running daemon keeps its previous input device until it is restarted (stop/restart the daemon, or restart via the launcher).
 
 #### Live input-level test
@@ -172,7 +178,7 @@ The launcher's Step 2 **Microphone** section appears whenever a live source othe
 
 #### Troubleshooting
 
-- **No devices listed / "Could not enumerate input devices":** confirm the microphone or headset is connected and enabled in the OS, allow microphone access (Windows Settings → Privacy & security → Microphone; macOS Privacy & Security → Microphone), then press **Refresh**. On Linux, cpal uses the ALSA host by default; ensure ALSA (and any PulseAudio/PipeWire ALSA bridge) sees the device.
+- **No devices listed / "Could not enumerate input devices":** confirm the microphone or headset is connected and enabled, allow microphone access (Windows Settings → Privacy & security → Microphone), then press **Refresh**. Windows 10/11 is the only tested/supported platform for this fork; Linux/macOS are untested/unsupported (on Linux, cpal uses the ALSA host and DeskDive's `arecord`/`aplay` backend ignores `DESKDIVE_INPUT_DEVICE`; on macOS the native backend reads it, but the fork is unverified there).
 - **Selected device not in the list / launch reports "Configured input device not found":** the named device was unplugged, disabled, or renamed. Choose an available device or **System default** and save again.
 - **Test fails to open/start the stream:** the error is shown inline (device busy, permission denied, disconnected, or unsupported sample format). Close other apps using the device exclusively, reconnect it, press **Refresh**, and retry.
 - **Status stays `No signal`:** check the hardware mute switch/button, the OS input level, and that the selected device is the one you are speaking into. If using **System default**, changing the OS default device requires **Refresh** to update the resolved name.
@@ -202,14 +208,14 @@ It is additive and only runs when invoked; the launcher GUI itself still does no
 
 Set `WLK_VENV_DIR` to install into another folder (for example `set "WLK_VENV_DIR=%TEMP%\opencode\wlk-venv"`). If `WLK_BIN` is set to a non-existent file or a directory the script fails with exit code `2` instead of silently installing elsewhere, matching the launcher's invalid-override behavior (unset `WLK_BIN` or fix the path). Pass `--force` or set `WLK_FORCE_INSTALL=1` to reinstall into the venv from git main even when `wlk.exe` exists (a valid `WLK_BIN` install is still skipped). The script works from `cmd`, PowerShell, or double-click; run it from a terminal to read the output because a double-clicked window closes on exit.
 
-A dedicated virtualenv keeps the install isolated and is auto-detected (manual steps, also for Linux/macOS; for example `%TEMP%\opencode\wlk-venv` on Windows):
+A dedicated virtualenv keeps the install isolated and is auto-detected (manual Windows example below; Linux/macOS equivalents are untested/unsupported for this fork):
 
 ```powershell
 python -m venv "$env:TEMP\opencode\wlk-venv"
 & "$env:TEMP\opencode\wlk-venv\Scripts\pip" install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
 ```
 
-The launcher UI does not install WLK itself. Point it at an existing install with **Auto-detect** or enter the executable path manually (for example the venv's `Scripts\wlk.exe` on Windows or `bin/wlk` on Unix), or choose program type **Python program** with prefix arguments `-m whisperlivekit`. After the default `install-wlk.bat` install (`%USERPROFILE%\.local\share\whisperlivekit`), **Auto-detect** finds it with no extra config; for a custom `WLK_VENV_DIR`, use the path manually or set `WLK_BIN` unless that folder is one of the discovery roots below. Discovery order for Auto-detect: `WLK_BIN` → `WLK_PYTHON` → saved path (`onboarding.toml`) → `wlk` on `PATH` → `VIRTUAL_ENV` → common venv roots (`%TEMP%\opencode\wlk-venv`, `~/.local/share/whisperlivekit`, `~/.venv`, `~/venv`, `~/.local/venvs/whisperlivekit`, and `.venv`/`venv` in the working directory). An invalid explicit `WLK_BIN`/`WLK_PYTHON` override is reported instead of being silently ignored.
+The launcher UI does not install WLK itself. Point it at an existing install with **Auto-detect** or enter the executable path manually (for example the venv's `Scripts\wlk.exe` on Windows), or choose program type **Python program** with prefix arguments `-m whisperlivekit`. After the default `install-wlk.bat` install (`%USERPROFILE%\.local\share\whisperlivekit`), **Auto-detect** finds it with no extra config; for a custom `WLK_VENV_DIR`, use the path manually or set `WLK_BIN` unless that folder is one of the discovery roots below. Discovery order for Auto-detect: `WLK_BIN` → `WLK_PYTHON` → saved path (`onboarding.toml`) → `wlk` on `PATH` → `VIRTUAL_ENV` → common venv roots (`%TEMP%\opencode\wlk-venv`, `~/.local/share/whisperlivekit`, `~/.venv`, `~/venv`, `~/.local/venvs/whisperlivekit`, and `.venv`/`venv` in the working directory). An invalid explicit `WLK_BIN`/`WLK_PYTHON` override is reported instead of being silently ignored.
 
 #### Launcher-managed workflow
 
@@ -289,6 +295,8 @@ WLK_BIN=/path/to/wlk cargo test --test real_wlk_managed_lifecycle -- --ignored -
 `real_wlk_managed_lifecycle` verified on 2026-12-19 against `%LOCALAPPDATA%\Temp\opencode\wlk-venv\Scripts\wlk.exe`: passed in ~13 s (managed start with `CUDA_VISIBLE_DEVICES=-1`, health `HTTP 200 status=ok ready=true backend=faster-whisper`, `Running (managed)`, stop, PID/port gone), and also passed with auto-discovery (no `WLK_BIN`). The root real WLK speech test `real_whisperlivekit_speech_streams_partials_and_final` was re-verified the same day against WLK started on `127.0.0.1:8000` with `CUDA_VISIBLE_DEVICES=-1` and `--session-idle-timeout 0` using `WLK_PCM=%LOCALAPPDATA%\Temp\opencode\wlk-sample-16k.pcm`: passed in ~17 s with `Partial`/`Final` events for three utterances.
 
 `install-wlk.bat` was verified on 2026-12-19 without a fresh network install: the skip path against `%LOCALAPPDATA%\Temp\opencode\wlk-venv` and against a fake default `%USERPROFILE%\.local\share\whisperlivekit` returned exit `0`; missing/directory `WLK_BIN` returned exit `2`; missing git returned exit `3`; missing Python 3 returned exit `4`; `--force`/`WLK_FORCE_INSTALL=1` bypassed the existing-venv skip and failed safely at Python detection. The fresh venv creation + pip install path was not re-executed by the batch test (WLK was already installed from git main).
+
+`build-deskdive.bat` was verified on 2026-12-19: `opencode\launcher\build-deskdive.bat --no-pause` from the repo root built `target\release\deskdive.exe` and exited `0` (release build 6m 41s from a cold release target); running it from `%TEMP%` by absolute path resolved the repo root relative to the script, rebuilt `deskdive.exe`, and exited `0`; with a restricted `PATH` containing only `C:\Windows\System32` it exited `1` with the missing-Cargo message and <https://rustup.rs>; `--help` exited `0`; an unknown argument exited `1`; a copy outside a repo root without `Cargo.toml` exited `1`. The pause helper was exercised separately: a `cmd /c` invocation without `--no-pause` paused, an interactive-type `cmd.exe` (no `/c`) exited without pausing, and `--no-pause` suppressed the pause. `opencode\START_HERE.md` contains no fenced code blocks and no forbidden terminal strings (`git clone`, `cargo build`, `set `, `pip install`, `wlk serve`, `PowerShell`, `Command Prompt`, `paste commands`).
 
 ## Follow-ups
 
