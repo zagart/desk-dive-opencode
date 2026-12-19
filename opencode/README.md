@@ -56,6 +56,8 @@ Set `DESKDIVE_BIN` before running the `.bat` (or the GUI) to override the DeskDi
 
 To create a Desktop shortcut without hardcoding paths, run `powershell -ExecutionPolicy Bypass -File opencode\launcher\install-desktop-shortcut.ps1`; it resolves `opencode\launcher\launch.bat` relative to the script.
 
+On Windows, the optional WLK bootstrap `opencode\launcher\install-wlk.bat` installs WhisperLiveKit from git main into the auto-detected default venv when missing; see "One-time WLK install" below.
+
 DeskDive lookup order in the GUI itself:
 
 1. `DESKDIVE_BIN` environment variable (must point to a file)
@@ -134,14 +136,28 @@ Verified on 2026-12-19 against WhisperLiveKit `main` (commit `22e14b3`): the Ope
 pip install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
 ```
 
-A dedicated virtualenv keeps the install isolated and is auto-detected (for example `%TEMP%\opencode\wlk-venv` on Windows):
+On Windows, an optional bootstrap batch script wraps the isolated venv install:
+
+```bat
+opencode\launcher\install-wlk.bat
+```
+
+It is additive and only runs when invoked; the launcher GUI itself still does not install WLK. It:
+
+- skips the install (prints the path, exits `0`) when `WLK_BIN` points to an existing file or when the target venv already has `Scripts\wlk.exe`; the target is `WLK_VENV_DIR` when set, otherwise `%USERPROFILE%\.local\share\whisperlivekit`, which the launcher's **Auto-detect** already searches;
+- otherwise checks that `git` is available, finds Python 3 (`py -3`, then `python`, then `python3`), creates the venv, upgrades pip, runs `pip install --upgrade "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`, and verifies `Scripts\wlk.exe` exists;
+- prints the installed path and next steps (use **Auto-detect** in the launcher panel, then **Test** / save and launch) or a clear error with troubleshooting and a non-zero exit code: `1` usage, `2` invalid `WLK_BIN`, `3` git missing, `4` Python 3 missing, `5` venv creation failed, `6` pip upgrade failed, `7` WLK install failed, `8` `wlk.exe` missing after install.
+
+Set `WLK_VENV_DIR` to install into another folder (for example `set "WLK_VENV_DIR=%TEMP%\opencode\wlk-venv"`). If `WLK_BIN` is set to a non-existent file or a directory the script fails with exit code `2` instead of silently installing elsewhere, matching the launcher's invalid-override behavior (unset `WLK_BIN` or fix the path). Pass `--force` or set `WLK_FORCE_INSTALL=1` to reinstall into the venv from git main even when `wlk.exe` exists (a valid `WLK_BIN` install is still skipped). The script works from `cmd`, PowerShell, or double-click; run it from a terminal to read the output because a double-clicked window closes on exit.
+
+A dedicated virtualenv keeps the install isolated and is auto-detected (manual steps, also for Linux/macOS; for example `%TEMP%\opencode\wlk-venv` on Windows):
 
 ```powershell
 python -m venv "$env:TEMP\opencode\wlk-venv"
 & "$env:TEMP\opencode\wlk-venv\Scripts\pip" install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
 ```
 
-The launcher does not install WLK itself. Point it at an existing install with **Auto-detect** or enter the executable path manually (for example the venv's `Scripts\wlk.exe` on Windows or `bin/wlk` on Unix), or choose program type **Python program** with prefix arguments `-m whisperlivekit`. Discovery order for Auto-detect: `WLK_BIN` → `WLK_PYTHON` → saved path (`onboarding.toml`) → `wlk` on `PATH` → `VIRTUAL_ENV` → common venv roots (`%TEMP%\opencode\wlk-venv`, `~/.local/share/whisperlivekit`, `~/.venv`, `~/venv`, `~/.local/venvs/whisperlivekit`, and `.venv`/`venv` in the working directory). An invalid explicit `WLK_BIN`/`WLK_PYTHON` override is reported instead of being silently ignored.
+The launcher UI does not install WLK itself. Point it at an existing install with **Auto-detect** or enter the executable path manually (for example the venv's `Scripts\wlk.exe` on Windows or `bin/wlk` on Unix), or choose program type **Python program** with prefix arguments `-m whisperlivekit`. After the default `install-wlk.bat` install (`%USERPROFILE%\.local\share\whisperlivekit`), **Auto-detect** finds it with no extra config; for a custom `WLK_VENV_DIR`, use the path manually or set `WLK_BIN` unless that folder is one of the discovery roots below. Discovery order for Auto-detect: `WLK_BIN` → `WLK_PYTHON` → saved path (`onboarding.toml`) → `wlk` on `PATH` → `VIRTUAL_ENV` → common venv roots (`%TEMP%\opencode\wlk-venv`, `~/.local/share/whisperlivekit`, `~/.venv`, `~/venv`, `~/.local/venvs/whisperlivekit`, and `.venv`/`venv` in the working directory). An invalid explicit `WLK_BIN`/`WLK_PYTHON` override is reported instead of being silently ignored.
 
 #### Launcher-managed workflow
 
@@ -171,7 +187,8 @@ wlk serve --backend faster-whisper --backend-policy localagreement --model base 
 #### Troubleshooting
 
 - **CUDA/cuBLAS errors (`cublas64_12.dll` missing, ctranslate2 CUDA failure):** ctranslate2 may auto-select CUDA even without the CUDA runtime DLLs. Add an environment override `CUDA_VISIBLE_DEVICES=-1` in the local server panel (or prefix manual starts with it) to force CPU. The protocol verification and lifecycle test ran CPU-only; GPU latency was not benchmarked.
-- **WLK missing the realtime endpoint (`404` / `unsupported_event` on `/v1/realtime`):** PyPI 0.2.28 predates the OpenAI Realtime endpoint. Reinstall from git main (`pip install --force-reinstall "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`), then use **Auto-detect** or point the path at that install's `wlk`.
+- **WLK missing the realtime endpoint (`404` / `unsupported_event` on `/v1/realtime`):** PyPI 0.2.28 predates the OpenAI Realtime endpoint. Reinstall from git main (`pip install --force-reinstall "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`, or on Windows rerun `opencode\launcher\install-wlk.bat --force` / with `WLK_FORCE_INSTALL=1` for a venv install), then use **Auto-detect** or point the path at that install's `wlk`.
+- **`install-wlk.bat` fails:** the script prints the failing step and exits non-zero (`2` invalid `WLK_BIN`, `3` git missing from `PATH`, `4` Python 3 not found, `5`–`8` venv/pip/install/verify failures). Run it from `cmd` or PowerShell to see the output; for `WLK_BIN` errors fix the path or unset `WLK_BIN` before retrying.
 - **`session_idle_timeout` / error after a quiet pause:** the server was started without `--session-idle-timeout 0`. Launcher-managed starts always add it; add it to manual commands or use the panel **Start**.
 - **Port already in use / wrong server:** if a healthy server already answers the health URL, the launcher reuses it as external and will not stop or detach it; if something answers but is unhealthy, the launcher refuses to start WLK on that URL. Choose another host/port in the panel (the endpoint follows), stop the other process, or use **Test** to inspect `/health`.
 - **Start fails:** check **Last error**, the panel **Server log tail**, and `~/.config/deskdive-opencode/logs/wlk.log`; an early exit or timeout includes the log tail in the error.
@@ -218,6 +235,8 @@ WLK_BIN=/path/to/wlk cargo test --test real_wlk_managed_lifecycle -- --ignored -
 `isolated_full_flow` refuses to run unless `paths::home_dir()` equals `DESKDIVE_VERIFY_HOME`, so it cannot overwrite a real profile. On Windows it also requires that no other DeskDive daemon is holding the per-user IPC pipe. Verified during development against the real OpenCode key in an isolated profile using the fork's built binary (catalog fetch, Go desktop config, credential storage via `deskdive credential set --stdin`, `config show`, `daemon start`/status/stop, and real Go/Console inference calls reporting `go-plus` / `balance`).
 
 `real_wlk_managed_lifecycle` verified on 2026-12-19 against `%LOCALAPPDATA%\Temp\opencode\wlk-venv\Scripts\wlk.exe`: passed in ~13 s (managed start with `CUDA_VISIBLE_DEVICES=-1`, health `HTTP 200 status=ok ready=true backend=faster-whisper`, `Running (managed)`, stop, PID/port gone), and also passed with auto-discovery (no `WLK_BIN`). The root real WLK speech test `real_whisperlivekit_speech_streams_partials_and_final` was re-verified the same day against WLK started on `127.0.0.1:8000` with `CUDA_VISIBLE_DEVICES=-1` and `--session-idle-timeout 0` using `WLK_PCM=%LOCALAPPDATA%\Temp\opencode\wlk-sample-16k.pcm`: passed in ~17 s with `Partial`/`Final` events for three utterances.
+
+`install-wlk.bat` was verified on 2026-12-19 without a fresh network install: the skip path against `%LOCALAPPDATA%\Temp\opencode\wlk-venv` and against a fake default `%USERPROFILE%\.local\share\whisperlivekit` returned exit `0`; missing/directory `WLK_BIN` returned exit `2`; missing git returned exit `3`; missing Python 3 returned exit `4`; `--force`/`WLK_FORCE_INSTALL=1` bypassed the existing-venv skip and failed safely at Python detection. The fresh venv creation + pip install path was not re-executed by the batch test (WLK was already installed from git main).
 
 ## Follow-ups
 

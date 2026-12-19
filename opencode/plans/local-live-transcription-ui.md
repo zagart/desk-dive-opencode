@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** Blocks 1–5 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
+**Status:** Blocks 1–5 and 7 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -28,10 +28,11 @@
 - **Where control lives:** Launcher only; no DeskDive runtime/TUI server management.
 
 **Standing directive:** Implement the plan in the next session; owner does the final desktop click-through.
+**Owner follow-up (2026-12-19):** Add an optional WhisperLiveKit install bootstrap batch that creates a venv and pip-installs WLK from git main when missing (Block 7); no change to auto-manage control or launcher-only control.
 
 ## Summary
 
-6 blocks (5 implementation/docs blocks delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
+7 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
 
 ## Delegation
 
@@ -55,6 +56,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 3 — subagent — done — commit `feat(launcher): add local live transcription server panel to step 2` — Verify green
 - Block 4 — subagent — done — commit `feat(launcher): orchestrate managed WLK server across save and launch` — Verify green
 - Block 5 — subagent — done — commit `test(launcher): add real WLK managed lifecycle test and document workflow` — Verify green; ignored `real_wlk_managed_lifecycle` passed against temp WLK venv
+- Block 7 — subagent — done — commit `feat(launcher): add optional WLK install bootstrap batch` — Verify green; skip/error paths tested, fresh network install path not exercised
 
 ## Shape reference
 
@@ -184,3 +186,22 @@ Update the review screen/save report to show the server plan/status and log loca
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy.
 **Records:** none — acceptance is recorded in the session summary/HANDOVER update, not a record file.
 **Commit:** none — owner acceptance/report-only block.
+
+#### Block 7: Optional WLK install bootstrap batch (owner follow-up)
+
+**Status:** completed
+**Delegate:** subagent
+**Scope:** Add a tracked optional batch bootstrap `opencode/launcher/install-wlk.bat` that installs WhisperLiveKit from git main when missing: detect an existing `WLK_BIN` or existing default venv (`~/.local/share/whisperlivekit`) `wlk` executable and skip install when present; otherwise locate Python (`py -3`, `python`, `python3`), create the venv (default `~/.local/share/whisperlivekit`, overridable via `WLK_VENV_DIR`), install/upgrade pip and `git+https://github.com/QuentinFuxa/WhisperLiveKit.git`, verify the `wlk(.exe)` executable exists, and print clear errors/troubleshooting with non-zero exit codes on failure. Keep repo paths relative; use the existing auto-detected home venv location so launcher **Auto-detect** finds it with no extra config. Update `opencode/README.md` and `opencode/HANDOVER.md`.
+**Process:** none — one-off
+**Requires:** Blocks 1–5
+**Blocked by:** none
+**Write scope:** `opencode/launcher/install-wlk.bat` (new), `opencode/README.md`, `opencode/HANDOVER.md`
+**Context:** `opencode/launcher/src/local_server.rs` discovery roots (`~/.local/share/whisperlivekit`, `Scripts/wlk.exe` on Windows / `bin/wlk` on Unix); `opencode/README.md` "One-time WLK install", "Launcher-managed workflow", "Troubleshooting"; `opencode/HANDOVER.md`; existing `opencode/launcher/launch.bat` and `install-desktop-shortcut.ps1` for relative-path style; verified WLK install requires git main (`pip install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`, PyPI 0.2.28 predates the realtime endpoint); existing temp WLK venv at `%LOCALAPPDATA%\Temp\opencode\wlk-venv` for testing the "already installed" skip path.
+**Tasks:**
+1. Implement `install-wlk.bat`: idempotent existing-install check, Python detection, venv creation, pip install from git main, verification, clear messages, non-zero exit codes on failure, no automatic install unless run.
+2. Update README (one-time WLK install batch usage, Auto-detect afterwards, troubleshooting) and HANDOVER.
+3. Verify the skip path with existing temp venv via `WLK_VENV_DIR`, check error paths/messages where testable, and ensure existing launcher tests still pass.
+**Verify:** run `opencode\launcher\install-wlk.bat` with `WLK_VENV_DIR=%LOCALAPPDATA%\Temp\opencode\wlk-venv` (existing wlk -> skip, exit 0), exercise error/syntax paths; `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` (unchanged green).
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`; optional bootstrap, no upstream edits).
+**Records:** none — fork has no record system; usage lives in `opencode/README.md`.
+**Commit:** `feat(launcher): add optional WLK install bootstrap batch`
