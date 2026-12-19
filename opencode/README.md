@@ -72,7 +72,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
    - The catalog is parsed into two filters:
      - **Desktop candidates**: `type == "chat"`, image input, `chat-completions` API (or `recommended_api == "chat-completions"`), provider `opencode-go` or `opencode`. `opencode-go/deepseek-v4.1-flash` is recommended when present.
      - **OpenCode live candidates**: `type == "realtime"` (`gpt-live-1.1` currently).
-2. **Desktop model + explicit live talk** — pick a desktop model from the catalog; then choose one live-talk source. **No live source is preselected**; the screen will not continue until you pick one, including *None*.
+2. **Desktop model + explicit live talk** — pick a desktop model from the catalog; then choose one live-talk source. Saved selections (desktop provider/model and live source/model/endpoint) are restored from launcher state on startup and applied when the catalog validates; API keys are never stored, so key fields stay empty. On a fresh profile nothing is preselected and the screen will not continue until you pick one, including *None*.
    - **None** — speech disabled; text/desktop only.
    - **OpenCode live** — pick a hosted realtime model from the catalog (`gpt-live-1.1`). Billed from **Console balance**, not the Go allowance.
    - **External Gemini Live** — model is required (hint `gemini-4-live`), endpoint defaults to `wss://generativelanguage.googleapis.com`, requires a Gemini API key.
@@ -95,7 +95,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
   - `[providers.opencode_desktop]` `kind = "openai-compat"`, endpoint `https://opencode.ai/inference/go/openai/v1` for `opencode-go` models or `https://opencode.ai/inference/openai/v1` for `opencode` Console models, explicit model, `credential_name = "opencode_api_key"`, `api_key_env = "OPENCODE_API_KEY"`.
   - `[routing]` `brain = "opencode_desktop"`, `decide = "local"`, `motor = "direct"`, `verify = "os"`, and `speech = "disabled"`, `speech = "speech"` for local STT (`[providers.speech]` `kind = "openai-transcribe"` with explicit model/endpoint and optional `credential_name = "speech_api_key"`), or `speech = "speech"` for local live transcription (`[providers.speech]` `kind = "openai-realtime"` with ws/wss endpoint, explicit model, and optional `credential_name = "speech_api_key"`).
 - `~/.config/deskdive/deskdive-live.toml` — separate realtime config for Gemini Live / OpenAI Realtime / local compatible realtime (`[providers.live]`, `routing.speech = "passthrough"`, `routing.brain = "live"`). For OpenCode live it saves the intended `kind = "openai-live"`, endpoint `https://opencode.ai/inference/openai/v1`, model, and `credential_name = "opencode_api_key"`; see limitations below.
-- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (choices, endpoints, paths, launch-supported flag, and optional `[local_server]` WLK settings); **no secrets**. Managed WLK logs go to `~/.config/deskdive-opencode/logs/wlk.log`.
+- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (saved desktop selection, live source/model/endpoint, endpoints, paths, launch-supported flag, and optional `[local_server]` WLK settings); **no secrets**. Saved selections are restored when the launcher starts (API keys are not stored). Managed WLK logs go to `~/.config/deskdive-opencode/logs/wlk.log`.
 - Credentials (via DeskDive CLI, stored in DeskDive's owner-only `~/.config/deskdive/env`):
   - `opencode_api_key`
   - `gemini_api_key`

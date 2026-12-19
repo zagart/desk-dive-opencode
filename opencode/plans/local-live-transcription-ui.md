@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** Blocks 1–5 and 7 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
+**Status:** Blocks 1–5, 7, 8 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -29,10 +29,11 @@
 
 **Standing directive:** Implement the plan in the next session; owner does the final desktop click-through.
 **Owner follow-up (2026-12-19):** Add an optional WhisperLiveKit install bootstrap batch that creates a venv and pip-installs WLK from git main when missing (Block 7); no change to auto-manage control or launcher-only control.
+**Owner feedback from Block 6 (2026-12-19):** The live transcription model (`whisper-1`) had to be retyped after saving/reopening; restore saved live source, model, and endpoint selections (and desktop selection when available) on launcher startup (Block 8).
 
 ## Summary
 
-7 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
+8 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block + 1 owner-feedback restore-on-startup fix block delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
 
 ## Delegation
 
@@ -57,6 +58,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 4 — subagent — done — commit `feat(launcher): orchestrate managed WLK server across save and launch` — Verify green
 - Block 5 — subagent — done — commit `test(launcher): add real WLK managed lifecycle test and document workflow` — Verify green; ignored `real_wlk_managed_lifecycle` passed against temp WLK venv
 - Block 7 — subagent — done — commit `feat(launcher): add optional WLK install bootstrap batch` — Verify green; skip/error paths tested, fresh network install path not exercised
+- Block 8 — subagent — done — commit `fix(launcher): restore saved live selections on startup` — Verify green
 
 ## Shape reference
 
@@ -205,3 +207,23 @@ Update the review screen/save report to show the server plan/status and log loca
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`; optional bootstrap, no upstream edits).
 **Records:** none — fork has no record system; usage lives in `opencode/README.md`.
 **Commit:** `feat(launcher): add optional WLK install bootstrap batch`
+
+#### Block 8: Restore saved launcher selections on startup (owner feedback)
+
+**Status:** completed
+**Delegate:** subagent
+**Scope:** On launcher startup, restore the saved launcher state selections: `live_source` (preselect the saved live-talk source), `live_model` and `live_endpoint` into the matching per-source form fields (e.g. `local_live_model` / `local_live_endpoint` for Local live transcription, so `whisper-1` is not required to be retyped), and saved `desktop_provider` / `desktop_model` selection once the validated catalog is available (fall back to the existing recommended choice if absent). Do not restore secrets/API keys (keep key fields empty; no secrets in state). Keep the existing `[local_server]` restore and endpoint sync working; legacy/absent state files must keep current defaults; unknown keys are ignored safely. Add unit tests for state parsing and restore mapping.
+**Process:** none — one-off
+**Requires:** Blocks 1, 3, 4
+**Blocked by:** none
+**Write scope:** `opencode/launcher/src/config.rs`, `opencode/launcher/src/app.rs`, `opencode/README.md`
+**Context:** `opencode/launcher/src/config.rs` (`LauncherState` serialized fields `desktop_provider`, `desktop_model`, `live_source`, `live_model`, `live_endpoint`, `live_credential_name`; `state_toml` / `state_toml_with_local_server`; `LiveSource`, `LiveKind::key()`, validation helpers); `opencode/launcher/src/app.rs` (`App` fields `live_kind`, `opencode_live_model`, `gemini_model/endpoint`, `openai_model/endpoint`, `local_realtime_model/endpoint`, `local_stt_model/endpoint`, `local_live_model/endpoint`, `desktop_selected`; `App::new()` startup restore of `load_local_server_settings`; catalog validation in `spawn_validation`/`poll_workers` where `desktop_selected` picks recommended; tests style); current saved state file `C:\Users\Zagart\.config\deskdive-opencode\onboarding.toml` shows `live_source = "local_live_transcription"`, `live_model = "whisper-1"`, `live_endpoint = "ws://127.0.0.1:8000/v1"`; `opencode/README.md` launcher state section. No secrets are stored (keys never restored).
+**Tasks:**
+1. Add a parse/load helper for saved launcher state selections (non-secret fields only): desktop provider/model, live source key, live model, live endpoint. Handle missing/legacy/invalid values gracefully without failing app startup.
+2. Restore saved values in `App::new()` before any UI: prefill live source selection and the matching model/endpoint fields; remember saved desktop provider/model and apply it when the catalog validates if the candidate exists (otherwise keep recommended).
+3. Add unit tests: parsing state with Local live transcription restores `live_kind`, `local_live_model = "whisper-1"`, endpoint; other live sources' fields map correctly; migrated/legacy/absent state keeps defaults; desktop selection restored when present and falls back when missing; no secret/key fields restored.
+4. Update `opencode/README.md` briefly that saved live source/model/endpoint and desktop selection are restored on startup (keys are not stored).
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` (use `$env:CARGO_TARGET_DIR='C:\Users\Zagart\AppData\Local\Temp\opencode\deskdive-launcher-target'` if cached target dir desired; D: has space). Report exact commands/results.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only change; no upstream edits; no secrets in state).
+**Records:** none — fork has no record system.
+**Commit:** `fix(launcher): restore saved live selections on startup`

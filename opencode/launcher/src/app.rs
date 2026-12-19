@@ -16,6 +16,7 @@ use crate::config::{
     self, ConfigPaths, DesktopSelection, GEMINI_LIVE_DEFAULT_ENDPOINT,
     LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT, LOCAL_REALTIME_DEFAULT_ENDPOINT,
     LOCAL_STT_DEFAULT_ENDPOINT, LiveKind, LiveSource, OPENAI_REALTIME_DEFAULT_ENDPOINT,
+    SavedLauncherState,
 };
 use crate::deskdive::{self, LaunchTarget};
 use crate::local_server::{
@@ -304,6 +305,84 @@ impl ServerControl for AppServerControl {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RestoredLiveSelection {
+    live_kind: Option<LiveKind>,
+    opencode_live_model: Option<String>,
+    gemini_model: String,
+    gemini_endpoint: String,
+    openai_model: String,
+    openai_endpoint: String,
+    local_realtime_model: String,
+    local_realtime_endpoint: String,
+    local_stt_model: String,
+    local_stt_endpoint: String,
+    local_live_model: String,
+    local_live_endpoint: String,
+}
+
+impl RestoredLiveSelection {
+    fn from_saved(saved: &SavedLauncherState, local_server_endpoint: Option<&str>) -> Self {
+        let mut restored = Self {
+            live_kind: saved.live_kind,
+            opencode_live_model: None,
+            gemini_model: String::new(),
+            gemini_endpoint: GEMINI_LIVE_DEFAULT_ENDPOINT.to_owned(),
+            openai_model: String::new(),
+            openai_endpoint: OPENAI_REALTIME_DEFAULT_ENDPOINT.to_owned(),
+            local_realtime_model: String::new(),
+            local_realtime_endpoint: LOCAL_REALTIME_DEFAULT_ENDPOINT.to_owned(),
+            local_stt_model: String::new(),
+            local_stt_endpoint: LOCAL_STT_DEFAULT_ENDPOINT.to_owned(),
+            local_live_model: String::new(),
+            local_live_endpoint: local_server_endpoint
+                .unwrap_or(LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT)
+                .to_owned(),
+        };
+        let model = saved.live_model.clone().unwrap_or_default();
+        let endpoint = saved.live_endpoint.clone();
+        match saved.live_kind {
+            None | Some(LiveKind::None) => {}
+            Some(LiveKind::OpenCodeLive) => {
+                restored.opencode_live_model = saved.live_model.clone();
+            }
+            Some(LiveKind::GeminiLive) => {
+                restored.gemini_model = model;
+                if let Some(endpoint) = endpoint {
+                    restored.gemini_endpoint = endpoint;
+                }
+            }
+            Some(LiveKind::OpenAiRealtime) => {
+                restored.openai_model = model;
+                if let Some(endpoint) = endpoint {
+                    restored.openai_endpoint = endpoint;
+                }
+            }
+            Some(LiveKind::LocalRealtime) => {
+                restored.local_realtime_model = model;
+                if let Some(endpoint) = endpoint {
+                    restored.local_realtime_endpoint = endpoint;
+                }
+            }
+            Some(LiveKind::LocalStt) => {
+                restored.local_stt_model = model;
+                if let Some(endpoint) = endpoint {
+                    restored.local_stt_endpoint = endpoint;
+                }
+            }
+            Some(LiveKind::LocalLiveTranscription) => {
+                restored.local_live_model = model;
+                if local_server_endpoint.is_none()
+                    && let Some(endpoint) = endpoint
+                {
+                    restored.local_live_endpoint = endpoint;
+                }
+            }
+        }
+        restored
+    }
+}
+
 pub struct App {
     step: Step,
     api_key: String,
@@ -317,8 +396,10 @@ pub struct App {
     debounce_deadline: Option<Instant>,
     catalog: Option<Catalog>,
     desktop_selected: Option<usize>,
+    saved_desktop: Option<DesktopSelection>,
     live_kind: Option<LiveKind>,
     opencode_live_model: Option<String>,
+    saved_opencode_live_model: Option<String>,
     show_live_keys: bool,
     gemini_model: String,
     gemini_endpoint: String,
@@ -386,10 +467,22 @@ impl App {
             .unwrap_or_default();
         local_server.load_error = load_error;
         let initial_settings = loaded_settings.unwrap_or_default();
-        let mut local_live_endpoint = LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT.to_owned();
-        if let Ok(endpoint) = local_server.derived_endpoint() {
-            local_live_endpoint = endpoint;
-        }
+        let saved_launcher_state = match &paths_result {
+            Ok(config_paths) => config::load_saved_launcher_state(&config_paths.state_file),
+            Err(_) => SavedLauncherState::default(),
+        };
+        let local_server_endpoint = local_server.derived_endpoint().ok();
+        let restored_live = RestoredLiveSelection::from_saved(
+            &saved_launcher_state,
+            local_server_endpoint.as_deref(),
+        );
+        let saved_desktop = saved_launcher_state.desktop;
+        let saved_opencode_live_model =
+            if saved_launcher_state.live_kind == Some(LiveKind::OpenCodeLive) {
+                saved_launcher_state.live_model.clone()
+            } else {
+                None
+            };
         let local_server_log_path =
             local_server::default_log_dir().join(local_server::LOCAL_SERVER_LOG_FILE);
         let server_cancel = Arc::new(AtomicBool::new(false));
@@ -411,23 +504,25 @@ impl App {
             debounce_deadline: None,
             catalog: None,
             desktop_selected: None,
-            live_kind: None,
-            opencode_live_model: None,
+            saved_desktop,
+            live_kind: restored_live.live_kind,
+            opencode_live_model: restored_live.opencode_live_model,
+            saved_opencode_live_model,
             show_live_keys: false,
-            gemini_model: String::new(),
-            gemini_endpoint: GEMINI_LIVE_DEFAULT_ENDPOINT.to_owned(),
+            gemini_model: restored_live.gemini_model,
+            gemini_endpoint: restored_live.gemini_endpoint,
             gemini_key: String::new(),
-            openai_model: String::new(),
-            openai_endpoint: OPENAI_REALTIME_DEFAULT_ENDPOINT.to_owned(),
+            openai_model: restored_live.openai_model,
+            openai_endpoint: restored_live.openai_endpoint,
             openai_key: String::new(),
-            local_realtime_model: String::new(),
-            local_realtime_endpoint: LOCAL_REALTIME_DEFAULT_ENDPOINT.to_owned(),
+            local_realtime_model: restored_live.local_realtime_model,
+            local_realtime_endpoint: restored_live.local_realtime_endpoint,
             local_realtime_key: String::new(),
-            local_stt_model: String::new(),
-            local_stt_endpoint: LOCAL_STT_DEFAULT_ENDPOINT.to_owned(),
+            local_stt_model: restored_live.local_stt_model,
+            local_stt_endpoint: restored_live.local_stt_endpoint,
             local_stt_key: String::new(),
-            local_live_model: String::new(),
-            local_live_endpoint,
+            local_live_model: restored_live.local_live_model,
+            local_live_endpoint: restored_live.local_live_endpoint,
             local_live_key: String::new(),
             launch_target: LaunchTarget::ConsoleUi,
             binary: deskdive::locate_binary(),
@@ -457,17 +552,28 @@ impl App {
             match message.result {
                 Ok(catalog) => {
                     let previous_live_model = self.opencode_live_model.take();
-                    self.desktop_selected = catalog
+                    let saved_live_model = self.saved_opencode_live_model.take();
+                    let saved_desktop = self.saved_desktop.take();
+                    let candidates: Vec<(&str, &str, bool)> = catalog
                         .desktop
                         .iter()
-                        .position(|candidate| candidate.recommended)
-                        .or_else(|| (!catalog.desktop.is_empty()).then_some(0));
-                    self.opencode_live_model = previous_live_model.filter(|model| {
-                        catalog
-                            .live
-                            .iter()
-                            .any(|candidate| &candidate.model_id == model)
-                    });
+                        .map(|candidate| {
+                            (
+                                candidate.provider_id.as_str(),
+                                candidate.model_id.as_str(),
+                                candidate.recommended,
+                            )
+                        })
+                        .collect();
+                    self.desktop_selected =
+                        resolve_desktop_index(saved_desktop.as_ref(), &candidates);
+                    self.opencode_live_model =
+                        previous_live_model.or(saved_live_model).filter(|model| {
+                            catalog
+                                .live
+                                .iter()
+                                .any(|candidate| &candidate.model_id == model)
+                        });
                     self.catalog = Some(catalog);
                     self.validation = ValidationState::Valid;
                 }
@@ -994,7 +1100,7 @@ impl App {
         ui.add_space(4.0);
         ui.label(
             "Choose the model that plans desktop work, then explicitly choose what powers live talk. \
-             No live source is preselected.",
+             Saved choices are restored on startup; on a fresh profile no live source is preselected.",
         );
         ui.add_space(10.0);
 
@@ -2699,6 +2805,24 @@ fn server_status_color(ui: &egui::Ui, status: ServerStatus) -> egui::Color32 {
     }
 }
 
+fn resolve_desktop_index(
+    saved: Option<&DesktopSelection>,
+    candidates: &[(&str, &str, bool)],
+) -> Option<usize> {
+    saved
+        .and_then(|saved| {
+            candidates.iter().position(|(provider, model, _)| {
+                *provider == saved.provider_id.as_str() && *model == saved.model.as_str()
+            })
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|(_, _, recommended)| *recommended)
+        })
+        .or_else(|| (!candidates.is_empty()).then_some(0))
+}
+
 fn validate_or_push(
     errors: &mut Vec<String>,
     field: &str,
@@ -3287,5 +3411,235 @@ mod tests {
         });
         assert_eq!(panel.status, ServerStatus::Stopped);
         assert!(panel.detached_note.is_none());
+    }
+
+    fn saved_live(
+        kind: LiveKind,
+        model: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> SavedLauncherState {
+        SavedLauncherState {
+            live_kind: Some(kind),
+            live_model: model.map(str::to_owned),
+            live_endpoint: endpoint.map(str::to_owned),
+            ..SavedLauncherState::default()
+        }
+    }
+
+    #[test]
+    fn restore_maps_local_live_transcription_selection_fields() {
+        let saved = saved_live(
+            LiveKind::LocalLiveTranscription,
+            Some("whisper-1"),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        let restored = RestoredLiveSelection::from_saved(&saved, Some("ws://127.0.0.1:8000/v1"));
+        assert_eq!(restored.live_kind, Some(LiveKind::LocalLiveTranscription));
+        assert_eq!(restored.local_live_model, "whisper-1");
+        assert_eq!(restored.local_live_endpoint, "ws://127.0.0.1:8000/v1");
+        assert_eq!(restored.opencode_live_model, None);
+        assert!(restored.gemini_model.is_empty());
+        assert!(restored.openai_model.is_empty());
+        assert!(restored.local_realtime_model.is_empty());
+        assert!(restored.local_stt_model.is_empty());
+        assert_eq!(restored.gemini_endpoint, GEMINI_LIVE_DEFAULT_ENDPOINT);
+        assert_eq!(restored.openai_endpoint, OPENAI_REALTIME_DEFAULT_ENDPOINT);
+        assert_eq!(
+            restored.local_realtime_endpoint,
+            LOCAL_REALTIME_DEFAULT_ENDPOINT
+        );
+        assert_eq!(restored.local_stt_endpoint, LOCAL_STT_DEFAULT_ENDPOINT);
+    }
+
+    #[test]
+    fn restore_keeps_local_live_transcription_endpoint_consistent_with_local_server() {
+        let saved = saved_live(
+            LiveKind::LocalLiveTranscription,
+            Some("whisper-1"),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        let derived = RestoredLiveSelection::from_saved(&saved, Some("ws://127.0.0.1:8123/v1"));
+        assert_eq!(derived.local_live_endpoint, "ws://127.0.0.1:8123/v1");
+        assert_eq!(derived.local_live_model, "whisper-1");
+
+        let saved_endpoint = RestoredLiveSelection::from_saved(&saved, None);
+        assert_eq!(saved_endpoint.local_live_endpoint, "ws://127.0.0.1:8000/v1");
+
+        let default_endpoint = RestoredLiveSelection::from_saved(
+            &saved_live(LiveKind::LocalLiveTranscription, Some("whisper-1"), None),
+            None,
+        );
+        assert_eq!(
+            default_endpoint.local_live_endpoint,
+            LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT
+        );
+    }
+
+    #[test]
+    fn restore_maps_other_live_source_fields() {
+        let gemini = RestoredLiveSelection::from_saved(
+            &saved_live(
+                LiveKind::GeminiLive,
+                Some("gemini-4-live"),
+                Some("wss://gemini.example/v1"),
+            ),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(gemini.live_kind, Some(LiveKind::GeminiLive));
+        assert_eq!(gemini.gemini_model, "gemini-4-live");
+        assert_eq!(gemini.gemini_endpoint, "wss://gemini.example/v1");
+        assert!(gemini.local_live_model.is_empty());
+
+        let openai = RestoredLiveSelection::from_saved(
+            &saved_live(
+                LiveKind::OpenAiRealtime,
+                Some("gpt-realtime"),
+                Some(OPENAI_REALTIME_DEFAULT_ENDPOINT),
+            ),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(openai.live_kind, Some(LiveKind::OpenAiRealtime));
+        assert_eq!(openai.openai_model, "gpt-realtime");
+        assert_eq!(openai.openai_endpoint, OPENAI_REALTIME_DEFAULT_ENDPOINT);
+
+        let local_realtime = RestoredLiveSelection::from_saved(
+            &saved_live(
+                LiveKind::LocalRealtime,
+                Some("local-realtime"),
+                Some("ws://127.0.0.1:8000/v1/realtime"),
+            ),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(local_realtime.live_kind, Some(LiveKind::LocalRealtime));
+        assert_eq!(local_realtime.local_realtime_model, "local-realtime");
+        assert_eq!(
+            local_realtime.local_realtime_endpoint,
+            "ws://127.0.0.1:8000/v1/realtime"
+        );
+
+        let local_stt = RestoredLiveSelection::from_saved(
+            &saved_live(
+                LiveKind::LocalStt,
+                Some("whisper-1"),
+                Some("http://127.0.0.1:8080/v1"),
+            ),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(local_stt.live_kind, Some(LiveKind::LocalStt));
+        assert_eq!(local_stt.local_stt_model, "whisper-1");
+        assert_eq!(local_stt.local_stt_endpoint, "http://127.0.0.1:8080/v1");
+
+        let opencode = RestoredLiveSelection::from_saved(
+            &saved_live(LiveKind::OpenCodeLive, Some("gpt-live-1.1"), None),
+            None,
+        );
+        assert_eq!(opencode.live_kind, Some(LiveKind::OpenCodeLive));
+        assert_eq!(
+            opencode.opencode_live_model.as_deref(),
+            Some("gpt-live-1.1")
+        );
+        assert!(opencode.gemini_model.is_empty());
+        assert!(opencode.openai_model.is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_defaults_for_absent_and_none_selections() {
+        let defaults = RestoredLiveSelection::from_saved(
+            &SavedLauncherState::default(),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(defaults.live_kind, None);
+        assert_eq!(defaults.opencode_live_model, None);
+        assert!(defaults.gemini_model.is_empty());
+        assert_eq!(defaults.gemini_endpoint, GEMINI_LIVE_DEFAULT_ENDPOINT);
+        assert!(defaults.openai_model.is_empty());
+        assert_eq!(defaults.openai_endpoint, OPENAI_REALTIME_DEFAULT_ENDPOINT);
+        assert!(defaults.local_realtime_model.is_empty());
+        assert_eq!(
+            defaults.local_realtime_endpoint,
+            LOCAL_REALTIME_DEFAULT_ENDPOINT
+        );
+        assert!(defaults.local_stt_model.is_empty());
+        assert_eq!(defaults.local_stt_endpoint, LOCAL_STT_DEFAULT_ENDPOINT);
+        assert!(defaults.local_live_model.is_empty());
+        assert_eq!(defaults.local_live_endpoint, "ws://127.0.0.1:8000/v1");
+
+        let no_server = RestoredLiveSelection::from_saved(&SavedLauncherState::default(), None);
+        assert_eq!(
+            no_server.local_live_endpoint,
+            LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT
+        );
+
+        let none = RestoredLiveSelection::from_saved(
+            &saved_live(
+                LiveKind::None,
+                Some("ignored-model"),
+                Some("ws://127.0.0.1:9000/v1"),
+            ),
+            Some("ws://127.0.0.1:8000/v1"),
+        );
+        assert_eq!(none.live_kind, Some(LiveKind::None));
+        assert_eq!(none.opencode_live_model, None);
+        assert!(none.gemini_model.is_empty());
+        assert!(none.openai_model.is_empty());
+        assert!(none.local_realtime_model.is_empty());
+        assert!(none.local_stt_model.is_empty());
+        assert!(none.local_live_model.is_empty());
+        assert_eq!(none.gemini_endpoint, GEMINI_LIVE_DEFAULT_ENDPOINT);
+        assert_eq!(none.openai_endpoint, OPENAI_REALTIME_DEFAULT_ENDPOINT);
+        assert_eq!(
+            none.local_realtime_endpoint,
+            LOCAL_REALTIME_DEFAULT_ENDPOINT
+        );
+        assert_eq!(none.local_stt_endpoint, LOCAL_STT_DEFAULT_ENDPOINT);
+        assert_eq!(none.local_live_endpoint, "ws://127.0.0.1:8000/v1");
+    }
+
+    #[test]
+    fn restore_prefers_saved_desktop_selection_and_falls_back() {
+        let candidates = [
+            ("opencode-go", "deepseek-v4.1-flash", true),
+            ("opencode", "gpt-5", false),
+        ];
+        let saved = DesktopSelection::new("opencode", "gpt-5");
+        assert_eq!(resolve_desktop_index(Some(&saved), &candidates), Some(1));
+
+        let missing = DesktopSelection::new("opencode", "missing-model");
+        assert_eq!(resolve_desktop_index(Some(&missing), &candidates), Some(0));
+        assert_eq!(resolve_desktop_index(None, &candidates), Some(0));
+
+        let none_recommended = [
+            ("opencode-go", "deepseek-v4.1-flash", false),
+            ("opencode", "gpt-5", false),
+        ];
+        assert_eq!(
+            resolve_desktop_index(Some(&missing), &none_recommended),
+            Some(0)
+        );
+        assert_eq!(resolve_desktop_index(None, &none_recommended), Some(0));
+        assert_eq!(resolve_desktop_index(Some(&saved), &[]), None);
+    }
+
+    #[test]
+    fn restore_does_not_restore_secret_fields() {
+        let source = r#"
+version = 1
+desktop_provider = "opencode-go"
+desktop_model = "deepseek-v4.1-flash"
+live_source = "local_live_transcription"
+live_model = "whisper-1"
+live_endpoint = "ws://127.0.0.1:8000/v1"
+gemini_key = "sk-gemini-secret"
+openai_key = "sk-openai-secret"
+local_realtime_key = "sk-local-realtime-secret"
+local_stt_key = "sk-local-stt-secret"
+local_live_key = "sk-local-live-secret"
+"#;
+        let saved = config::parse_saved_launcher_state(source);
+        let restored = RestoredLiveSelection::from_saved(&saved, Some("ws://127.0.0.1:8000/v1"));
+        assert_eq!(restored.local_live_model, "whisper-1");
+        let rendered = format!("{restored:?}");
+        assert!(!rendered.contains("sk-"));
+        assert!(!rendered.contains("secret"));
     }
 }
