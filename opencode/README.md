@@ -53,6 +53,8 @@ On Windows you can also double-click **`opencode\launcher\launch.bat`** (or run 
 
 Set `DESKDIVE_BIN` before running the `.bat` (or the GUI) to override the DeskDive binary. If the release build needs a different drive, set `CARGO_TARGET_DIR` first (for example `set CARGO_TARGET_DIR=D:\build\launcher-target`), then run `launch.bat`.
 
+To create a Desktop shortcut without hardcoding paths, run `powershell -ExecutionPolicy Bypass -File opencode\launcher\install-desktop-shortcut.ps1`; it resolves `opencode\launcher\launch.bat` relative to the script.
+
 DeskDive lookup order in the GUI itself:
 
 1. `DESKDIVE_BIN` environment variable (must point to a file)
