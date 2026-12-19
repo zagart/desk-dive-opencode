@@ -9,8 +9,8 @@ use eframe::egui;
 use crate::catalog::{self, Catalog};
 use crate::config::{
     self, ConfigPaths, DesktopSelection, GEMINI_LIVE_DEFAULT_ENDPOINT,
-    LOCAL_REALTIME_DEFAULT_ENDPOINT, LOCAL_STT_DEFAULT_ENDPOINT, LiveKind, LiveSource,
-    OPENAI_REALTIME_DEFAULT_ENDPOINT,
+    LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT, LOCAL_REALTIME_DEFAULT_ENDPOINT,
+    LOCAL_STT_DEFAULT_ENDPOINT, LiveKind, LiveSource, OPENAI_REALTIME_DEFAULT_ENDPOINT,
 };
 use crate::deskdive::{self, LaunchTarget};
 use crate::paths;
@@ -90,6 +90,9 @@ pub struct App {
     local_stt_model: String,
     local_stt_endpoint: String,
     local_stt_key: String,
+    local_live_model: String,
+    local_live_endpoint: String,
+    local_live_key: String,
     launch_target: LaunchTarget,
     binary: Result<PathBuf, String>,
     paths: Result<ConfigPaths, String>,
@@ -139,6 +142,9 @@ impl App {
             local_stt_model: String::new(),
             local_stt_endpoint: LOCAL_STT_DEFAULT_ENDPOINT.to_owned(),
             local_stt_key: String::new(),
+            local_live_model: String::new(),
+            local_live_endpoint: LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT.to_owned(),
+            local_live_key: String::new(),
             launch_target: LaunchTarget::ConsoleUi,
             binary: deskdive::locate_binary(),
             paths: paths::default_paths(),
@@ -384,6 +390,28 @@ impl App {
                     has_api_key: key.is_some(),
                 }
             }
+            LiveKind::LocalLiveTranscription => {
+                let model = validate_or_push(
+                    &mut errors,
+                    "Local live transcription model",
+                    config::validate_model_id(&self.local_live_model),
+                );
+                let endpoint = validate_or_push(
+                    &mut errors,
+                    "Local live transcription endpoint",
+                    config::validate_endpoint(&self.local_live_endpoint, &["ws", "wss"]),
+                );
+                let key = validate_optional_key_or_push(
+                    &mut errors,
+                    "Local live transcription API key (optional)",
+                    &self.local_live_key,
+                );
+                LiveSource::LocalLiveTranscription {
+                    model: model.unwrap_or_default(),
+                    endpoint: endpoint.unwrap_or_default(),
+                    has_api_key: key.is_some(),
+                }
+            }
         };
         if errors.is_empty() {
             Ok(source)
@@ -421,6 +449,16 @@ impl App {
                 if *has_api_key {
                     let key = catalog::normalize_optional_key(&self.local_stt_key)?
                         .ok_or_else(|| "Enter the local STT API key.".to_string())?;
+                    credentials.push(CredentialInput {
+                        name: config::SPEECH_CREDENTIAL_NAME.into(),
+                        value: key,
+                    });
+                }
+            }
+            LiveSource::LocalLiveTranscription { has_api_key, .. } => {
+                if *has_api_key {
+                    let key = catalog::normalize_optional_key(&self.local_live_key)?
+                        .ok_or_else(|| "Enter the local live transcription API key.".to_string())?;
                     credentials.push(CredentialInput {
                         name: config::SPEECH_CREDENTIAL_NAME.into(),
                         value: key,
@@ -885,6 +923,39 @@ impl App {
                     false,
                 );
             }
+            LiveKind::LocalLiveTranscription => {
+                text_field(
+                    ui,
+                    "Local live transcription model (required)",
+                    &mut self.local_live_model,
+                    "e.g. whisper-1",
+                );
+                text_field(
+                    ui,
+                    "Local live transcription endpoint (ws:// or wss://)",
+                    &mut self.local_live_endpoint,
+                    "ws://127.0.0.1:8000/v1",
+                );
+                password_field(
+                    ui,
+                    "Local live transcription API key (optional)",
+                    &mut self.local_live_key,
+                    self.show_live_keys,
+                    "Leave empty if the server is keyless",
+                );
+                self.show_live_keys_checkbox(ui);
+                ui.label("Optional key is stored as credential speech_api_key.");
+                let color = ui.visuals().warn_fg_color;
+                wrapped_label(
+                    ui,
+                    "Streaming speech-to-text over WebSocket (for example WhisperLiveKit) feeds \
+                     your OpenCode desktop model; DeskDive replies with text (upstream has no TTS output role). \
+                     For WhisperLiveKit, start the server with --session-idle-timeout 0 so idle silence \
+                     does not close the session.",
+                    Some(color),
+                    false,
+                );
+            }
         }
     }
 
@@ -975,7 +1046,10 @@ impl App {
                             "Live config: {}",
                             paths.live_config.display()
                         ));
-                    } else if matches!(live, LiveSource::LocalStt { .. }) {
+                    } else if matches!(
+                        live,
+                        LiveSource::LocalStt { .. } | LiveSource::LocalLiveTranscription { .. }
+                    ) {
                         ui.label(
                             "Live talk: written into deskdive.toml as the speech route (no separate live file).",
                         );
@@ -1220,7 +1294,12 @@ fn live_talk_disabled_reason(live: &LiveSource) -> String {
         }
         LiveSource::None => "No live-talk source was selected.".into(),
         LiveSource::LocalStt { .. } => {
-            "Local STT is part of the desktop config; use the console or agent session instead.".into()
+            "Local STT is part of the desktop config; use the console or agent session instead."
+                .into()
+        }
+        LiveSource::LocalLiveTranscription { .. } => {
+            "Local live transcription is part of the desktop config; use the console or agent session instead."
+                .into()
         }
         _ => "Live talk launch is unavailable for this source.".into(),
     }

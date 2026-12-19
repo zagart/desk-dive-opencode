@@ -67,7 +67,7 @@ pub fn save_and_maybe_launch(
             }
             None => {
                 return Err(
-                    "Live talk session requires Gemini Live, OpenAI Realtime, or local compatible realtime."
+                    "Live talk session requires a full-duplex realtime source (Gemini Live, OpenAI Realtime, or local compatible realtime). Local STT and local live transcription belong in the desktop config."
                         .into(),
                 );
             }

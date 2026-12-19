@@ -26,6 +26,7 @@ pub const GEMINI_LIVE_DEFAULT_ENDPOINT: &str = "wss://generativelanguage.googlea
 pub const OPENAI_REALTIME_DEFAULT_ENDPOINT: &str = "wss://api.openai.com/v1/realtime";
 pub const LOCAL_REALTIME_DEFAULT_ENDPOINT: &str = "ws://127.0.0.1:8000/v1/realtime";
 pub const LOCAL_STT_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080/v1";
+pub const LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT: &str = "ws://127.0.0.1:8000/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopSelection {
@@ -68,16 +69,18 @@ pub enum LiveKind {
     OpenAiRealtime,
     LocalRealtime,
     LocalStt,
+    LocalLiveTranscription,
 }
 
 impl LiveKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::None,
         Self::OpenCodeLive,
         Self::GeminiLive,
         Self::OpenAiRealtime,
         Self::LocalRealtime,
         Self::LocalStt,
+        Self::LocalLiveTranscription,
     ];
 
     pub fn label(self) -> &'static str {
@@ -88,6 +91,7 @@ impl LiveKind {
             Self::OpenAiRealtime => "External OpenAI Realtime",
             Self::LocalRealtime => "Local compatible realtime",
             Self::LocalStt => "Local compatible STT",
+            Self::LocalLiveTranscription => "Local live transcription (WebSocket)",
         }
     }
 
@@ -109,6 +113,9 @@ impl LiveKind {
             Self::LocalStt => {
                 "OpenAI-compatible speech-to-text HTTP server feeds your OpenCode desktop model. Voice input only; upstream DeskDive has no TTS reply role."
             }
+            Self::LocalLiveTranscription => {
+                "Speech-only OpenAI Realtime-compatible transcription WebSocket server (for example WhisperLiveKit) streams partial transcripts into your OpenCode desktop model. No key is required unless your server asks for one."
+            }
         }
     }
 
@@ -120,6 +127,7 @@ impl LiveKind {
             Self::OpenAiRealtime => "openai_realtime",
             Self::LocalRealtime => "local_realtime",
             Self::LocalStt => "local_stt",
+            Self::LocalLiveTranscription => "local_live_transcription",
         }
     }
 }
@@ -148,6 +156,11 @@ pub enum LiveSource {
         endpoint: String,
         has_api_key: bool,
     },
+    LocalLiveTranscription {
+        model: String,
+        endpoint: String,
+        has_api_key: bool,
+    },
 }
 
 impl LiveSource {
@@ -159,6 +172,7 @@ impl LiveSource {
             Self::OpenAiRealtime { .. } => LiveKind::OpenAiRealtime,
             Self::LocalRealtime { .. } => LiveKind::LocalRealtime,
             Self::LocalStt { .. } => LiveKind::LocalStt,
+            Self::LocalLiveTranscription { .. } => LiveKind::LocalLiveTranscription,
         }
     }
 
@@ -173,7 +187,8 @@ impl LiveSource {
             | Self::GeminiLive { model, .. }
             | Self::OpenAiRealtime { model, .. }
             | Self::LocalRealtime { model, .. }
-            | Self::LocalStt { model, .. } => Some(model),
+            | Self::LocalStt { model, .. }
+            | Self::LocalLiveTranscription { model, .. } => Some(model),
         }
     }
 
@@ -183,7 +198,8 @@ impl LiveSource {
             Self::GeminiLive { endpoint, .. }
             | Self::OpenAiRealtime { endpoint, .. }
             | Self::LocalRealtime { endpoint, .. }
-            | Self::LocalStt { endpoint, .. } => Some(endpoint),
+            | Self::LocalStt { endpoint, .. }
+            | Self::LocalLiveTranscription { endpoint, .. } => Some(endpoint),
         }
     }
 
@@ -194,7 +210,10 @@ impl LiveSource {
             Self::GeminiLive { .. } => Some(GEMINI_CREDENTIAL_NAME),
             Self::OpenAiRealtime { .. } => Some(OPENAI_REALTIME_CREDENTIAL_NAME),
             Self::LocalRealtime { has_api_key, .. } => has_api_key.then_some(LIVE_CREDENTIAL_NAME),
-            Self::LocalStt { has_api_key, .. } => has_api_key.then_some(SPEECH_CREDENTIAL_NAME),
+            Self::LocalStt { has_api_key, .. }
+            | Self::LocalLiveTranscription { has_api_key, .. } => {
+                has_api_key.then_some(SPEECH_CREDENTIAL_NAME)
+            }
         }
     }
 
@@ -226,6 +245,9 @@ impl LiveSource {
             Self::OpenAiRealtime { model, endpoint }
             | Self::LocalRealtime {
                 model, endpoint, ..
+            }
+            | Self::LocalLiveTranscription {
+                model, endpoint, ..
             } => {
                 validate_model_id(model)?;
                 validate_endpoint(endpoint, &["ws", "wss"]).map(|_| ())
@@ -250,6 +272,9 @@ impl LiveSource {
             Self::LocalRealtime { .. } => None,
             Self::LocalStt { .. } => Some(
                 "Local STT is written into deskdive.toml as the speech route; DeskDive replies with text only (upstream has no TTS output role).",
+            ),
+            Self::LocalLiveTranscription { .. } => Some(
+                "Local live transcription is written into deskdive.toml as the speech route; DeskDive replies with text only (upstream has no TTS output role).",
             ),
         }
     }
@@ -434,6 +459,22 @@ pub fn desktop_config_toml(
             providers.insert("speech".to_owned(), provider);
             "speech"
         }
+        LiveSource::LocalLiveTranscription {
+            model,
+            endpoint,
+            has_api_key,
+        } => {
+            let mut provider = TomlProvider::new(
+                "openai-realtime",
+                Some(&validate_endpoint(endpoint, &["ws", "wss"])?),
+                Some(&validate_model_id(model)?),
+            );
+            if *has_api_key {
+                provider = provider.credential(SPEECH_CREDENTIAL_NAME, None);
+            }
+            providers.insert("speech".to_owned(), provider);
+            "speech"
+        }
         _ => "disabled",
     };
     let doc = TomlDoc::new(providers, TomlRoutes::desktop(speech));
@@ -455,7 +496,9 @@ pub struct GeneratedLiveConfig {
 pub fn live_config_toml(live: &LiveSource) -> Result<Option<GeneratedLiveConfig>, String> {
     live.validate()?;
     let (provider, launch_supported) = match live {
-        LiveSource::None | LiveSource::LocalStt { .. } => return Ok(None),
+        LiveSource::None
+        | LiveSource::LocalStt { .. }
+        | LiveSource::LocalLiveTranscription { .. } => return Ok(None),
         LiveSource::OpenCodeLive { model } => (
             TomlProvider::new(
                 "openai-live",
@@ -785,6 +828,59 @@ mod tests {
             value["providers"]["speech"]
                 .get("credential_name")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn local_live_transcription_writes_realtime_speech_route_into_desktop_config() {
+        let live = LiveSource::LocalLiveTranscription {
+            model: "whisper-1".into(),
+            endpoint: "ws://127.0.0.1:8000/v1".into(),
+            has_api_key: true,
+        };
+        let source = desktop_config_toml(&desktop("opencode-go"), &live).unwrap();
+        let value = parse(&source);
+        let speech = &value["providers"]["speech"];
+        assert_eq!(speech["kind"].as_str(), Some("openai-realtime"));
+        assert_eq!(speech["endpoint"].as_str(), Some("ws://127.0.0.1:8000/v1"));
+        assert_eq!(speech["model"].as_str(), Some("whisper-1"));
+        assert_eq!(speech["credential_name"].as_str(), Some("speech_api_key"));
+        assert!(speech.get("api_key_env").is_none());
+        assert_eq!(value["routing"]["speech"].as_str(), Some("speech"));
+        assert_eq!(value["routing"]["brain"].as_str(), Some("opencode_desktop"));
+        assert_eq!(value["routing"]["decide"].as_str(), Some("local"));
+        assert!(!live.writes_live_config());
+        assert!(!live.launch_supported());
+        assert!(live_config_toml(&live).unwrap().is_none());
+
+        let keyless = LiveSource::LocalLiveTranscription {
+            model: "whisper-1".into(),
+            endpoint: "ws://127.0.0.1:8000/v1".into(),
+            has_api_key: false,
+        };
+        let value = parse(&desktop_config_toml(&desktop("opencode-go"), &keyless).unwrap());
+        assert!(
+            value["providers"]["speech"]
+                .get("credential_name")
+                .is_none()
+        );
+        assert!(
+            LiveSource::LocalLiveTranscription {
+                model: "whisper-1".into(),
+                endpoint: "http://127.0.0.1:8000/v1".into(),
+                has_api_key: false,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LiveSource::LocalLiveTranscription {
+                model: "".into(),
+                endpoint: "ws://127.0.0.1:8000/v1".into(),
+                has_api_key: false,
+            }
+            .validate()
+            .is_err()
         );
     }
 

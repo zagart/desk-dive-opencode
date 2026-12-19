@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use deskdive_opencode_launcher::config::{
-    self, DesktopSelection, GEMINI_LIVE_DEFAULT_ENDPOINT, LOCAL_REALTIME_DEFAULT_ENDPOINT,
+    self, DesktopSelection, GEMINI_LIVE_DEFAULT_ENDPOINT,
+    LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT, LOCAL_REALTIME_DEFAULT_ENDPOINT,
     LOCAL_STT_DEFAULT_ENDPOINT, LiveSource, OPENAI_REALTIME_DEFAULT_ENDPOINT,
 };
 
@@ -58,6 +59,21 @@ fn generated_supported_configs_are_accepted_by_deskdive() {
         let live = LiveSource::LocalStt {
             model: "whisper-1".into(),
             endpoint: LOCAL_STT_DEFAULT_ENDPOINT.into(),
+            has_api_key,
+        };
+        assert_accepted(
+            dir.path(),
+            name,
+            &config::desktop_config_toml(&go, &live).unwrap(),
+        );
+    }
+    for (name, has_api_key) in [
+        ("desktop-live-transcription-keyless.toml", false),
+        ("desktop-live-transcription-keyed.toml", true),
+    ] {
+        let live = LiveSource::LocalLiveTranscription {
+            model: "whisper-1".into(),
+            endpoint: LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT.into(),
             has_api_key,
         };
         assert_accepted(
