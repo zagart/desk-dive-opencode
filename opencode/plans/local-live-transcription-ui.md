@@ -52,6 +52,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 
 - Block 1 — subagent — done — commit `feat(launcher): add local WLK server settings and command builder` — Verify `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` green (CARGO_TARGET_DIR redirected to C: temp because D: was full)
 - Block 2 — subagent — done — commit `feat(launcher): add WLK discovery, health checks, and managed server lifecycle` — Verify green; no leftover test/WLK processes
+- Block 3 — subagent — done — commit `feat(launcher): add local live transcription server panel to step 2` — Verify green
 
 ## Shape reference
 
@@ -101,7 +102,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 
 #### Block 3: Launcher UI for the local live transcription server
 
-**Status:** pending
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Add the server panel to step 2 when **Local live transcription (WebSocket)** is selected: editable WLK program path with **Auto-detect** action, backend/model/language/port fields with defaults, derived endpoint/health display, optional extra args/env fields, status indicator (`Not configured` / `Stopped` / `Starting` / `Running` / `Failed` with last error), command preview, log tail, and **Test** / **Start** / **Stop** buttons. Run health/start/stop on background threads using the existing mpsc channel pattern so the UI stays responsive. Restore saved local-server settings at startup. Keep step 2 validation gating Review on valid settings; an in-progress server start should show progress without freezing.
 **Process:** none — one-off
@@ -118,7 +119,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only UI change).
 **Records:** none — no durable decision record needed.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `feat(launcher): add local live transcription server panel to step 2`
 
 #### Block 4: Save & launch integration with managed server lifecycle
 

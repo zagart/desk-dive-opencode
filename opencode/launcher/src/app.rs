@@ -1,6 +1,11 @@
 //! Three-step egui onboarding wizard.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -13,8 +18,16 @@ use crate::config::{
     LOCAL_STT_DEFAULT_ENDPOINT, LiveKind, LiveSource, OPENAI_REALTIME_DEFAULT_ENDPOINT,
 };
 use crate::deskdive::{self, LaunchTarget};
+use crate::local_server::{
+    self, CandidateSource, DiscoveryReport, HealthReport, LocalServerManager, LocalServerProgram,
+    LocalServerSettings, LocalServerState, LocalServerTiming,
+};
 use crate::paths;
 use crate::save::{self, CredentialInput, SavePlan, SaveReport};
+
+const LOCAL_SERVER_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const LOCAL_SERVER_LOG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const LOG_TAIL_MAX_BYTES: u64 = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -62,6 +75,132 @@ enum SaveState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramKind {
+    Wlk,
+    Python,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerStatus {
+    NotConfigured,
+    Stopped,
+    Starting,
+    Running,
+    Failed,
+}
+
+impl ServerStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "Not configured",
+            Self::Stopped => "Stopped",
+            Self::Starting => "Starting",
+            Self::Running => "Running",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerOperation {
+    Detect,
+    Test,
+    Start,
+    Stop,
+}
+
+impl ServerOperation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Detect => "Detecting WLK…",
+            Self::Test => "Testing health…",
+            Self::Start => "Starting server…",
+            Self::Stop => "Stopping server…",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelAction {
+    Detect,
+    Test,
+    Start,
+    Stop,
+    RefreshLog,
+}
+
+struct LocalServerPanel {
+    program_kind: ProgramKind,
+    program: String,
+    python_args: String,
+    backend: String,
+    backend_policy: String,
+    model: String,
+    language: String,
+    host: String,
+    port: String,
+    extra_args: String,
+    env: String,
+    status: ServerStatus,
+    detail: Option<String>,
+    last_error: Option<String>,
+    log_tail: Option<String>,
+    detect_notice: Option<String>,
+    detect_error: Option<String>,
+    load_error: Option<String>,
+    pending: Option<ServerOperation>,
+    status_refresh_in_flight: bool,
+    log_refresh_in_flight: bool,
+    log_refresh_pending: bool,
+    next_status_refresh_at: Instant,
+    next_log_refresh_at: Instant,
+}
+
+enum ServerMessage {
+    Discovered(DiscoveryReport),
+    Tested {
+        result: Result<HealthReport, String>,
+    },
+    StartFinished {
+        result: Result<LocalServerState, String>,
+        state: LocalServerState,
+    },
+    StopFinished {
+        result: Result<LocalServerState, String>,
+        state: LocalServerState,
+    },
+    Refreshed {
+        state: LocalServerState,
+    },
+    LogTail {
+        tail: Option<String>,
+    },
+}
+
+enum ServerCommand {
+    Detect {
+        saved: Option<LocalServerProgram>,
+        ctx: egui::Context,
+    },
+    Test {
+        settings: LocalServerSettings,
+        ctx: egui::Context,
+    },
+    Start {
+        settings: LocalServerSettings,
+        ctx: egui::Context,
+    },
+    Stop {
+        ctx: egui::Context,
+    },
+    Refresh {
+        settings: Option<LocalServerSettings>,
+        ctx: egui::Context,
+    },
+    Shutdown,
+}
+
 pub struct App {
     step: Step,
     api_key: String,
@@ -99,6 +238,13 @@ pub struct App {
     save_state: SaveState,
     save_tx: Sender<SaveMessage>,
     save_rx: Receiver<SaveMessage>,
+    local_server: LocalServerPanel,
+    local_server_log_path: PathBuf,
+    server_tx: Sender<ServerMessage>,
+    server_rx: Receiver<ServerMessage>,
+    server_cmd_tx: Sender<ServerCommand>,
+    server_worker: Option<std::thread::JoinHandle<()>>,
+    server_cancel: Arc<AtomicBool>,
 }
 
 impl Default for App {
@@ -111,9 +257,44 @@ impl App {
     pub fn new() -> Self {
         let (validation_tx, validation_rx) = mpsc::channel();
         let (save_tx, save_rx) = mpsc::channel();
+        let (server_tx, server_rx) = mpsc::channel();
         let auth_available = paths::opencode_auth_path()
             .map(|path| path.is_file())
             .unwrap_or(false);
+        let paths_result = paths::default_paths();
+        let mut load_error = None;
+        let loaded_settings = match &paths_result {
+            Ok(config_paths) => {
+                match local_server::load_local_server_settings(&config_paths.state_file) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        load_error = Some(format!(
+                            "Could not load saved local server settings: {error}"
+                        ));
+                        None
+                    }
+                }
+            }
+            Err(_) => None,
+        };
+        let mut local_server = loaded_settings
+            .as_ref()
+            .map(LocalServerPanel::from_settings)
+            .unwrap_or_default();
+        local_server.load_error = load_error;
+        let initial_settings = loaded_settings.unwrap_or_default();
+        let mut local_live_endpoint = LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT.to_owned();
+        if let Ok(endpoint) = local_server.derived_endpoint() {
+            local_live_endpoint = endpoint;
+        }
+        let local_server_log_path =
+            local_server::default_log_dir().join(local_server::LOCAL_SERVER_LOG_FILE);
+        let server_cancel = Arc::new(AtomicBool::new(false));
+        let (server_cmd_tx, server_worker) = spawn_local_server_worker(
+            Some(initial_settings),
+            server_tx.clone(),
+            Arc::clone(&server_cancel),
+        );
         Self {
             step: Step::Key,
             api_key: String::new(),
@@ -143,14 +324,21 @@ impl App {
             local_stt_endpoint: LOCAL_STT_DEFAULT_ENDPOINT.to_owned(),
             local_stt_key: String::new(),
             local_live_model: String::new(),
-            local_live_endpoint: LOCAL_LIVE_TRANSCRIPTION_DEFAULT_ENDPOINT.to_owned(),
+            local_live_endpoint,
             local_live_key: String::new(),
             launch_target: LaunchTarget::ConsoleUi,
             binary: deskdive::locate_binary(),
-            paths: paths::default_paths(),
+            paths: paths_result,
             save_state: SaveState::Idle,
             save_tx,
             save_rx,
+            local_server,
+            local_server_log_path,
+            server_tx,
+            server_rx,
+            server_cmd_tx,
+            server_worker: Some(server_worker),
+            server_cancel,
         }
     }
 
@@ -195,6 +383,9 @@ impl App {
                     Err(error) => SaveState::Failed(error),
                 };
             }
+        }
+        while let Ok(message) = self.server_rx.try_recv() {
+            self.local_server.apply_message(message);
         }
     }
 
@@ -406,6 +597,9 @@ impl App {
                     "Local live transcription API key (optional)",
                     &self.local_live_key,
                 );
+                if let Err(error) = self.local_server.build_settings() {
+                    errors.push(format!("Local server: {error}"));
+                }
                 LiveSource::LocalLiveTranscription {
                     model: model.unwrap_or_default(),
                     endpoint: endpoint.unwrap_or_default(),
@@ -659,7 +853,7 @@ impl App {
         }
     }
 
-    fn render_models(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn render_models(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
             egui::RichText::new("Step 2 — Desktop model and live-talk source")
                 .strong()
@@ -735,7 +929,7 @@ impl App {
                     wrapped_label(ui, kind.description(), Some(weak), false);
                     if selected {
                         ui.add_space(4.0);
-                        self.render_live_fields(ui, kind);
+                        self.render_live_fields(ui, ctx, kind);
                     }
                 });
                 ui.add_space(4.0);
@@ -779,7 +973,7 @@ impl App {
         });
     }
 
-    fn render_live_fields(&mut self, ui: &mut egui::Ui, kind: LiveKind) {
+    fn render_live_fields(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, kind: LiveKind) {
         match kind {
             LiveKind::None => {}
             LiveKind::OpenCodeLive => {
@@ -955,7 +1149,493 @@ impl App {
                     Some(color),
                     false,
                 );
+                ui.add_space(6.0);
+                self.render_local_server_panel(ui, ctx);
             }
+        }
+    }
+
+    fn render_local_server_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut edited = false;
+        let mut endpoint_source_edited = false;
+        let mut action = None;
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Local WhisperLiveKit server").strong());
+            wrapped_label(
+                ui,
+                "The launcher can test, start, and stop a local WLK process for this endpoint. \
+                 Server settings live in launcher state (no secrets).",
+                None,
+                false,
+            );
+            if let Some(error) = &self.local_server.load_error {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(ui, error, Some(color), false);
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Status:");
+                let color = server_status_color(ui, self.local_server.status);
+                ui.colored_label(color, self.local_server.status.label());
+                if let Some(pending) = self.local_server.pending {
+                    ui.spinner();
+                    ui.label(pending.label());
+                }
+            });
+            if let Some(detail) = &self.local_server.detail {
+                let weak = ui.visuals().weak_text_color();
+                wrapped_label(ui, detail, Some(weak), false);
+            }
+            if let Some(error) = &self.local_server.last_error {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(ui, &format!("Last error: {error}"), Some(color), false);
+            }
+
+            ui.add_space(4.0);
+            let mut kind = self.local_server.program_kind;
+            let pending = self.local_server.pending;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Program type:");
+                ui.radio_value(&mut kind, ProgramKind::Wlk, "WLK executable");
+                ui.radio_value(&mut kind, ProgramKind::Python, "Python program");
+                if ui
+                    .add_enabled(pending.is_none(), egui::Button::new("Auto-detect"))
+                    .clicked()
+                {
+                    action = Some(PanelAction::Detect);
+                }
+            });
+            if kind != self.local_server.program_kind {
+                self.local_server.program_kind = kind;
+                edited = true;
+            }
+            let path_label = match self.local_server.program_kind {
+                ProgramKind::Wlk => "WLK program path",
+                ProgramKind::Python => "Python executable",
+            };
+            let path_hint = match self.local_server.program_kind {
+                ProgramKind::Wlk => "wlk or full path to wlk.exe",
+                ProgramKind::Python => "python.exe or interpreter on PATH",
+            };
+            if text_field_changed(ui, path_label, &mut self.local_server.program, path_hint) {
+                edited = true;
+            }
+            if self.local_server.program_kind == ProgramKind::Python
+                && text_field_changed(
+                    ui,
+                    "Python prefix arguments",
+                    &mut self.local_server.python_args,
+                    "-m whisperlivekit",
+                )
+            {
+                edited = true;
+            }
+            if text_field_changed(
+                ui,
+                "Backend",
+                &mut self.local_server.backend,
+                local_server::DEFAULT_BACKEND,
+            ) {
+                edited = true;
+            }
+            if text_field_changed(
+                ui,
+                "Backend policy",
+                &mut self.local_server.backend_policy,
+                local_server::DEFAULT_BACKEND_POLICY,
+            ) {
+                edited = true;
+            }
+            if text_field_changed(
+                ui,
+                "Model",
+                &mut self.local_server.model,
+                local_server::DEFAULT_MODEL,
+            ) {
+                edited = true;
+            }
+            if text_field_changed(
+                ui,
+                "Language",
+                &mut self.local_server.language,
+                local_server::DEFAULT_LANGUAGE,
+            ) {
+                edited = true;
+            }
+            if text_field_changed(
+                ui,
+                "Host",
+                &mut self.local_server.host,
+                local_server::DEFAULT_HOST,
+            ) {
+                edited = true;
+                endpoint_source_edited = true;
+            }
+            if text_field_changed(ui, "Port", &mut self.local_server.port, "8000") {
+                edited = true;
+                endpoint_source_edited = true;
+            }
+
+            match self.local_server.derived_urls() {
+                Ok((endpoint, health)) => {
+                    ui.label(format!("Derived endpoint: {endpoint}"));
+                    ui.label(format!("Derived health URL: {health}"));
+                }
+                Err(error) => {
+                    let color = ui.visuals().error_fg_color;
+                    wrapped_label(
+                        ui,
+                        &format!("Derived endpoint/health unavailable: {error}"),
+                        Some(color),
+                        false,
+                    );
+                }
+            }
+
+            if text_field_changed(
+                ui,
+                "Extra arguments (optional)",
+                &mut self.local_server.extra_args,
+                "--vac --no-vad",
+            ) {
+                edited = true;
+            }
+            if multiline_field_changed(
+                ui,
+                "Environment overrides (optional, KEY=VALUE per line; no secrets)",
+                &mut self.local_server.env,
+                "CUDA_VISIBLE_DEVICES=-1",
+            ) {
+                edited = true;
+            }
+
+            let settings_result = self.local_server.build_settings();
+            if let Err(error) = &settings_result {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(
+                    ui,
+                    &format!("Invalid local server settings: {error}"),
+                    Some(color),
+                    false,
+                );
+            }
+            match &settings_result {
+                Ok(settings) => match command_preview(settings) {
+                    Ok(preview) => {
+                        ui.label("Command preview");
+                        ui.add(egui::Label::new(egui::RichText::new(preview).monospace()).wrap());
+                    }
+                    Err(error) => {
+                        let color = ui.visuals().error_fg_color;
+                        wrapped_label(
+                            ui,
+                            &format!("Command preview unavailable: {error}"),
+                            Some(color),
+                            false,
+                        );
+                    }
+                },
+                Err(_) => {
+                    let weak = ui.visuals().weak_text_color();
+                    ui.colored_label(
+                        weak,
+                        "Command preview unavailable until settings are valid.",
+                    );
+                }
+            }
+
+            ui.add_space(4.0);
+            let settings_valid = settings_result.is_ok();
+            let status = self.local_server.status;
+            let can_test = pending.is_none() && settings_valid;
+            let can_start = pending.is_none()
+                && settings_valid
+                && !matches!(status, ServerStatus::Starting | ServerStatus::Running);
+            let can_stop =
+                pending.is_none() && matches!(status, ServerStatus::Running | ServerStatus::Failed);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(can_test, egui::Button::new("Test"))
+                    .clicked()
+                {
+                    action = Some(PanelAction::Test);
+                }
+                let start_label = if pending == Some(ServerOperation::Start) {
+                    "Starting…"
+                } else {
+                    "Start"
+                };
+                if ui
+                    .add_enabled(can_start, egui::Button::new(start_label))
+                    .clicked()
+                {
+                    action = Some(PanelAction::Start);
+                }
+                let stop_label = if pending == Some(ServerOperation::Stop) {
+                    "Stopping…"
+                } else {
+                    "Stop"
+                };
+                if ui
+                    .add_enabled(can_stop, egui::Button::new(stop_label))
+                    .clicked()
+                {
+                    action = Some(PanelAction::Stop);
+                }
+                if ui
+                    .add_enabled(
+                        !self.local_server.log_refresh_in_flight,
+                        egui::Button::new("Refresh log"),
+                    )
+                    .clicked()
+                {
+                    action = Some(PanelAction::RefreshLog);
+                }
+                if self.local_server.log_refresh_in_flight {
+                    ui.spinner();
+                    ui.label("Reading log…");
+                }
+            });
+
+            if let Some(error) = &self.local_server.detect_error {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(ui, error, Some(color), false);
+            }
+            if let Some(notice) = &self.local_server.detect_notice {
+                let color = success_color(ui);
+                wrapped_label(ui, &format!("Detected: {notice}"), Some(color), false);
+            }
+
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Server log tail").strong());
+            match &self.local_server.log_tail {
+                Some(tail) if !tail.trim().is_empty() => {
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .id_salt("local_server_log_tail")
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(tail).monospace()).wrap());
+                        });
+                }
+                _ => {
+                    let weak = ui.visuals().weak_text_color();
+                    ui.colored_label(weak, "No log output yet.");
+                }
+            }
+        });
+
+        if edited {
+            self.local_server.on_edited();
+            if endpoint_source_edited {
+                self.sync_local_endpoint_from_server();
+            }
+        }
+        match action {
+            Some(PanelAction::Detect) => self.detect_local_server(ctx),
+            Some(PanelAction::Test) => self.test_local_server(ctx),
+            Some(PanelAction::Start) => self.start_local_server(ctx),
+            Some(PanelAction::Stop) => self.stop_local_server(ctx),
+            Some(PanelAction::RefreshLog) => self.request_log_tail(ctx),
+            None => {}
+        }
+    }
+
+    fn detect_local_server(&mut self, ctx: &egui::Context) {
+        if self.local_server.pending.is_some() {
+            return;
+        }
+        let saved = match self.local_server.current_program() {
+            Ok(program) => Some(program),
+            Err(error) => {
+                self.local_server.detect_notice = None;
+                self.local_server.detect_error = Some(error);
+                return;
+            }
+        };
+        self.local_server.detect_notice = None;
+        self.local_server.detect_error = None;
+        self.local_server.pending = Some(ServerOperation::Detect);
+        if self
+            .server_cmd_tx
+            .send(ServerCommand::Detect {
+                saved,
+                ctx: ctx.clone(),
+            })
+            .is_err()
+        {
+            self.local_server.pending = None;
+            self.local_server.detect_error = Some("Local server worker is unavailable.".to_owned());
+        }
+        ctx.request_repaint();
+    }
+
+    fn test_local_server(&mut self, ctx: &egui::Context) {
+        if self.local_server.pending.is_some() {
+            return;
+        }
+        let settings = match self.local_server.build_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.local_server.status = ServerStatus::NotConfigured;
+                self.local_server.last_error = Some(error);
+                return;
+            }
+        };
+        self.local_server.pending = Some(ServerOperation::Test);
+        if self
+            .server_cmd_tx
+            .send(ServerCommand::Test {
+                settings,
+                ctx: ctx.clone(),
+            })
+            .is_err()
+        {
+            self.local_server.pending = None;
+            self.local_server.status = ServerStatus::Failed;
+            self.local_server.last_error = Some("Local server worker is unavailable.".to_owned());
+        }
+        ctx.request_repaint();
+    }
+
+    fn start_local_server(&mut self, ctx: &egui::Context) {
+        if self.local_server.pending.is_some() {
+            return;
+        }
+        let settings = match self.local_server.build_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.local_server.status = ServerStatus::NotConfigured;
+                self.local_server.last_error = Some(error);
+                return;
+            }
+        };
+        self.local_server.pending = Some(ServerOperation::Start);
+        self.local_server.status = ServerStatus::Starting;
+        self.local_server.detail = Some("Starting local server and waiting for health…".to_owned());
+        self.local_server.last_error = None;
+        self.local_server.log_tail = None;
+        self.local_server.log_refresh_pending = true;
+        self.local_server.next_status_refresh_at =
+            Instant::now() + LOCAL_SERVER_STATUS_REFRESH_INTERVAL;
+        if self
+            .server_cmd_tx
+            .send(ServerCommand::Start {
+                settings,
+                ctx: ctx.clone(),
+            })
+            .is_err()
+        {
+            self.local_server.pending = None;
+            self.local_server.status = ServerStatus::Failed;
+            self.local_server.detail = None;
+            self.local_server.last_error = Some("Local server worker is unavailable.".to_owned());
+        }
+        ctx.request_repaint();
+    }
+
+    fn stop_local_server(&mut self, ctx: &egui::Context) {
+        if self.local_server.pending.is_some() {
+            return;
+        }
+        self.local_server.pending = Some(ServerOperation::Stop);
+        if matches!(self.local_server.status, ServerStatus::Running) {
+            self.local_server.detail = Some("Stopping local server…".to_owned());
+        }
+        if self
+            .server_cmd_tx
+            .send(ServerCommand::Stop { ctx: ctx.clone() })
+            .is_err()
+        {
+            self.local_server.pending = None;
+            self.local_server.status = ServerStatus::Failed;
+            self.local_server.detail = None;
+            self.local_server.last_error = Some("Local server worker is unavailable.".to_owned());
+        }
+        ctx.request_repaint();
+    }
+
+    fn request_log_tail(&mut self, ctx: &egui::Context) {
+        if self.local_server.log_refresh_in_flight {
+            return;
+        }
+        self.local_server.log_refresh_in_flight = true;
+        let tx = self.server_tx.clone();
+        let path = self.local_server_log_path.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let tail = read_log_tail_file(&path, LOG_TAIL_MAX_BYTES);
+            let _ = tx.send(ServerMessage::LogTail { tail });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_local_server(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut request_log = false;
+        let mut request_refresh = false;
+        let mut settings_for_refresh = None;
+        {
+            let panel = &mut self.local_server;
+            let periodic_log =
+                matches!(panel.status, ServerStatus::Starting | ServerStatus::Running)
+                    && now >= panel.next_log_refresh_at;
+            if (panel.log_refresh_pending || periodic_log) && !panel.log_refresh_in_flight {
+                panel.log_refresh_pending = false;
+                panel.next_log_refresh_at = now + LOCAL_SERVER_LOG_REFRESH_INTERVAL;
+                request_log = true;
+            }
+            if panel.status == ServerStatus::Running
+                && panel.pending.is_none()
+                && !panel.status_refresh_in_flight
+                && now >= panel.next_status_refresh_at
+            {
+                panel.next_status_refresh_at = now + LOCAL_SERVER_STATUS_REFRESH_INTERVAL;
+                settings_for_refresh = panel.build_settings().ok();
+                request_refresh = true;
+            }
+        }
+        if request_log {
+            self.request_log_tail(ctx);
+        }
+        if request_refresh {
+            self.local_server.status_refresh_in_flight = true;
+            if self
+                .server_cmd_tx
+                .send(ServerCommand::Refresh {
+                    settings: settings_for_refresh,
+                    ctx: ctx.clone(),
+                })
+                .is_err()
+            {
+                self.local_server.status_refresh_in_flight = false;
+            }
+        }
+        let panel = &self.local_server;
+        if panel.pending.is_some()
+            || panel.status_refresh_in_flight
+            || panel.log_refresh_in_flight
+            || panel.log_refresh_pending
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if matches!(panel.status, ServerStatus::Starting | ServerStatus::Running) {
+            let now = Instant::now();
+            let mut next = panel.next_log_refresh_at;
+            if panel.status == ServerStatus::Running
+                && panel.pending.is_none()
+                && !panel.status_refresh_in_flight
+            {
+                next = next.min(panel.next_status_refresh_at);
+            }
+            ctx.request_repaint_after(next.saturating_duration_since(now));
+        }
+    }
+
+    fn sync_local_endpoint_from_server(&mut self) {
+        if let Ok(endpoint) = self.local_server.derived_endpoint() {
+            self.local_live_endpoint = endpoint;
         }
     }
 
@@ -1189,6 +1869,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_workers();
         self.maybe_auto_validate(ctx);
+        self.poll_local_server(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1216,6 +1897,515 @@ impl eframe::App for App {
                     ui.add_space(12.0);
                 });
         });
+    }
+}
+
+impl LocalServerPanel {
+    fn from_settings(settings: &LocalServerSettings) -> Self {
+        let (program_kind, program, python_args) = match &settings.program {
+            LocalServerProgram::Wlk { path } => (
+                ProgramKind::Wlk,
+                path.clone(),
+                join_args(&["-m".to_owned(), "whisperlivekit".to_owned()]),
+            ),
+            LocalServerProgram::Python { python, args } => {
+                (ProgramKind::Python, python.clone(), join_args(args))
+            }
+        };
+        let now = Instant::now();
+        Self {
+            program_kind,
+            program,
+            python_args,
+            backend: settings.backend.clone(),
+            backend_policy: settings.backend_policy.clone(),
+            model: settings.model.clone(),
+            language: settings.language.clone(),
+            host: settings.host.clone(),
+            port: settings.port.to_string(),
+            extra_args: join_args(&settings.extra_args),
+            env: format_env_lines(&settings.env),
+            status: ServerStatus::Stopped,
+            detail: None,
+            last_error: None,
+            log_tail: None,
+            detect_notice: None,
+            detect_error: None,
+            load_error: None,
+            pending: None,
+            status_refresh_in_flight: false,
+            log_refresh_in_flight: false,
+            log_refresh_pending: false,
+            next_status_refresh_at: now,
+            next_log_refresh_at: now,
+        }
+    }
+
+    fn current_program(&self) -> Result<LocalServerProgram, String> {
+        match self.program_kind {
+            ProgramKind::Wlk => Ok(LocalServerProgram::wlk(self.program.clone())),
+            ProgramKind::Python => Ok(LocalServerProgram::python(
+                self.program.clone(),
+                split_args(&self.python_args)?,
+            )),
+        }
+    }
+
+    fn build_settings(&self) -> Result<LocalServerSettings, String> {
+        let settings = LocalServerSettings {
+            program: self.current_program()?,
+            backend: self.backend.clone(),
+            backend_policy: self.backend_policy.clone(),
+            model: self.model.clone(),
+            language: self.language.clone(),
+            host: self.host.clone(),
+            port: local_server::parse_port(&self.port)?,
+            extra_args: split_args(&self.extra_args)?,
+            env: parse_env_lines(&self.env)?,
+        };
+        settings.validated()
+    }
+
+    fn derived_urls(&self) -> Result<(String, String), String> {
+        let host = local_server::validate_host(&self.host)?;
+        let port = local_server::parse_port(&self.port)?;
+        let settings = LocalServerSettings {
+            host,
+            port,
+            ..LocalServerSettings::default()
+        };
+        Ok((settings.endpoint()?, settings.health_url()?))
+    }
+
+    fn derived_endpoint(&self) -> Result<String, String> {
+        Ok(self.derived_urls()?.0)
+    }
+
+    fn apply_program(&mut self, program: &LocalServerProgram) {
+        match program {
+            LocalServerProgram::Wlk { path } => {
+                self.program_kind = ProgramKind::Wlk;
+                self.program = path.clone();
+            }
+            LocalServerProgram::Python { python, args } => {
+                self.program_kind = ProgramKind::Python;
+                self.program = python.clone();
+                self.python_args = join_args(args);
+            }
+        }
+    }
+
+    fn recompute_status_after_edit(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        match self.build_settings() {
+            Ok(_) => {
+                if self.status == ServerStatus::NotConfigured {
+                    self.status = ServerStatus::Stopped;
+                    self.detail = None;
+                    self.last_error = None;
+                }
+            }
+            Err(_) => {
+                if !matches!(self.status, ServerStatus::Starting | ServerStatus::Running) {
+                    self.status = ServerStatus::NotConfigured;
+                    self.detail = None;
+                }
+            }
+        }
+    }
+
+    fn on_edited(&mut self) {
+        self.detect_notice = None;
+        self.detect_error = None;
+        self.recompute_status_after_edit();
+    }
+
+    fn apply_state(&mut self, state: &LocalServerState) {
+        match state {
+            LocalServerState::Stopped => {
+                self.status = ServerStatus::Stopped;
+                self.detail = None;
+                self.last_error = None;
+            }
+            LocalServerState::Starting { .. } => {
+                self.status = ServerStatus::Starting;
+                self.detail = Some(state.detail());
+            }
+            LocalServerState::Running { .. } => {
+                self.status = ServerStatus::Running;
+                self.detail = Some(state.detail());
+                self.last_error = None;
+            }
+            LocalServerState::Failed { message, .. } => {
+                self.status = ServerStatus::Failed;
+                self.detail = None;
+                self.last_error = Some(message.clone());
+            }
+        }
+        self.next_log_refresh_at = Instant::now();
+        self.log_refresh_pending = true;
+    }
+
+    fn apply_action_result(
+        &mut self,
+        result: Result<LocalServerState, String>,
+        state: &LocalServerState,
+    ) {
+        match result {
+            Ok(state) => self.apply_state(&state),
+            Err(error) => {
+                self.status = ServerStatus::Failed;
+                self.last_error = Some(error);
+                self.detail = match state {
+                    LocalServerState::Stopped | LocalServerState::Failed { .. } => None,
+                    _ => Some(state.detail()),
+                };
+                self.next_log_refresh_at = Instant::now();
+                self.log_refresh_pending = true;
+            }
+        }
+    }
+
+    fn apply_test_result(&mut self, result: Result<HealthReport, String>) {
+        self.pending = None;
+        match result {
+            Ok(report) if report.is_healthy() => {
+                self.status = ServerStatus::Running;
+                self.last_error = None;
+                self.detail = Some(format!("Health check: {}", report.describe()));
+            }
+            Ok(report) => {
+                self.status = ServerStatus::Failed;
+                self.last_error = Some(format!("Health check failed: {}", report.describe()));
+                self.detail = None;
+            }
+            Err(error) => {
+                self.status = ServerStatus::Failed;
+                self.last_error = Some(error);
+                self.detail = None;
+            }
+        }
+        self.next_log_refresh_at = Instant::now();
+        self.log_refresh_pending = true;
+    }
+
+    fn apply_detected(&mut self, report: DiscoveryReport) {
+        self.pending = None;
+        match report.select() {
+            Err(error) => {
+                self.detect_notice = None;
+                self.detect_error = Some(format!("Auto-detect failed: {error}"));
+            }
+            Ok(Some(candidate)) => {
+                self.apply_program(&candidate.program);
+                self.recompute_status_after_edit();
+                self.detect_error = None;
+                let others = report.candidates.len().saturating_sub(1);
+                let suffix = if others > 0 {
+                    format!("; {others} other candidate(s) available")
+                } else {
+                    String::new()
+                };
+                self.detect_notice = Some(format!(
+                    "{} ({}){}",
+                    describe_program(&candidate.program),
+                    source_description(&candidate.source),
+                    suffix
+                ));
+            }
+            Ok(None) => {
+                self.detect_notice = None;
+                let mut message =
+                    "No usable WhisperLiveKit installation was found. Install WLK or enter its path manually."
+                        .to_owned();
+                if let Some(rejected) = report.rejected.first() {
+                    message.push_str(&format!(
+                        " ({} rejected: {})",
+                        source_description(&rejected.source),
+                        rejected.reason
+                    ));
+                }
+                self.detect_error = Some(message);
+            }
+        }
+    }
+
+    fn apply_message(&mut self, message: ServerMessage) {
+        match message {
+            ServerMessage::Discovered(report) => self.apply_detected(report),
+            ServerMessage::Tested { result } => self.apply_test_result(result),
+            ServerMessage::StartFinished { result, state } => {
+                self.pending = None;
+                self.apply_action_result(result, &state);
+            }
+            ServerMessage::StopFinished { result, state } => {
+                self.pending = None;
+                self.apply_action_result(result, &state);
+            }
+            ServerMessage::Refreshed { state } => {
+                self.status_refresh_in_flight = false;
+                if self.pending.is_none() && self.status == ServerStatus::Running {
+                    self.apply_state(&state);
+                }
+            }
+            ServerMessage::LogTail { tail } => {
+                self.log_refresh_in_flight = false;
+                self.log_tail = tail;
+            }
+        }
+    }
+}
+
+impl Default for LocalServerPanel {
+    fn default() -> Self {
+        Self::from_settings(&LocalServerSettings::default())
+    }
+}
+
+fn spawn_local_server_worker(
+    initial_settings: Option<LocalServerSettings>,
+    tx: Sender<ServerMessage>,
+    cancel: Arc<AtomicBool>,
+) -> (Sender<ServerCommand>, std::thread::JoinHandle<()>) {
+    let (command_tx, command_rx) = mpsc::channel::<ServerCommand>();
+    let handle = std::thread::spawn(move || {
+        let mut manager = initial_settings.map(|settings| {
+            LocalServerManager::new(settings).with_cancellation(Arc::clone(&cancel))
+        });
+        while let Ok(command) = command_rx.recv() {
+            match command {
+                ServerCommand::Detect { saved, ctx } => {
+                    let report = local_server::discover_local_server(saved.as_ref());
+                    let _ = tx.send(ServerMessage::Discovered(report));
+                    ctx.request_repaint();
+                }
+                ServerCommand::Test { settings, ctx } => {
+                    sync_manager_with_settings(&mut manager, &settings, &cancel);
+                    let timeout = manager
+                        .as_ref()
+                        .map(|active| active.timing().health_timeout)
+                        .unwrap_or_else(|| LocalServerTiming::default().health_timeout);
+                    let result = settings
+                        .health_url()
+                        .and_then(|url| local_server::check_health(&url, timeout));
+                    let _ = tx.send(ServerMessage::Tested { result });
+                    ctx.request_repaint();
+                }
+                ServerCommand::Start { settings, ctx } => {
+                    let mut active = manager.take().unwrap_or_else(|| {
+                        LocalServerManager::new(settings.clone())
+                            .with_cancellation(Arc::clone(&cancel))
+                    });
+                    let result = match active.set_settings(settings.clone()) {
+                        Ok(()) => active.start(),
+                        Err(error) => Err(error),
+                    };
+                    let state = active.state().clone();
+                    manager = Some(active);
+                    let _ = tx.send(ServerMessage::StartFinished { result, state });
+                    ctx.request_repaint();
+                }
+                ServerCommand::Stop { ctx } => {
+                    let (result, state) = match manager.as_mut() {
+                        Some(active) => (active.stop(), active.state().clone()),
+                        None => (Ok(LocalServerState::Stopped), LocalServerState::Stopped),
+                    };
+                    let _ = tx.send(ServerMessage::StopFinished { result, state });
+                    ctx.request_repaint();
+                }
+                ServerCommand::Refresh { settings, ctx } => {
+                    if let Some(settings) = &settings {
+                        sync_manager_with_settings(&mut manager, settings, &cancel);
+                    }
+                    let state = manager
+                        .as_mut()
+                        .map(LocalServerManager::refresh)
+                        .unwrap_or(LocalServerState::Stopped);
+                    let _ = tx.send(ServerMessage::Refreshed { state });
+                    ctx.request_repaint();
+                }
+                ServerCommand::Shutdown => break,
+            }
+        }
+    });
+    (command_tx, handle)
+}
+
+fn sync_manager_with_settings(
+    manager: &mut Option<LocalServerManager>,
+    settings: &LocalServerSettings,
+    cancel: &Arc<AtomicBool>,
+) {
+    match manager {
+        Some(active) => {
+            let _ = active.set_settings(settings.clone());
+        }
+        None => {
+            *manager = Some(
+                LocalServerManager::new(settings.clone()).with_cancellation(Arc::clone(cancel)),
+            );
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.server_cancel.store(true, Ordering::Relaxed);
+        let _ = self.server_cmd_tx.send(ServerCommand::Shutdown);
+        if let Some(handle) = self.server_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn split_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_content = false;
+    for ch in raw.chars() {
+        match quote {
+            Some(active) if ch == active => {
+                quote = None;
+                has_content = true;
+            }
+            Some(_) => {
+                current.push(ch);
+                has_content = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has_content = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_content {
+                    args.push(std::mem::take(&mut current));
+                    has_content = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                has_content = true;
+            }
+        }
+    }
+    if let Some(active) = quote {
+        return Err(format!("Unclosed {active} quote in argument list."));
+    }
+    if has_content {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+    {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_owned()
+    }
+}
+
+fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("Environment line {} must be KEY=VALUE.", index + 1));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "Environment line {} is missing a variable name before '='.",
+                index + 1
+            ));
+        }
+        env.insert(key.to_owned(), value.trim().to_owned());
+    }
+    Ok(env)
+}
+
+fn format_env_lines(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn command_preview(settings: &LocalServerSettings) -> Result<String, String> {
+    let command = settings.command()?;
+    let mut text = quote_arg(&command.program);
+    for arg in &command.args {
+        text.push(' ');
+        text.push_str(&quote_arg(arg));
+    }
+    for (key, value) in &command.env {
+        text.push('\n');
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&quote_arg(value));
+    }
+    Ok(text)
+}
+
+fn describe_program(program: &LocalServerProgram) -> String {
+    match program {
+        LocalServerProgram::Wlk { path } => path.clone(),
+        LocalServerProgram::Python { python, args } => {
+            format!("{python} {}", join_args(args))
+        }
+    }
+}
+
+fn source_description(source: &CandidateSource) -> String {
+    match source {
+        CandidateSource::SavedSetting => "current settings".to_owned(),
+        other => other.label(),
+    }
+}
+
+fn read_log_tail_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
+        file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn server_status_color(ui: &egui::Ui, status: ServerStatus) -> egui::Color32 {
+    match status {
+        ServerStatus::NotConfigured | ServerStatus::Stopped => ui.visuals().weak_text_color(),
+        ServerStatus::Starting => ui.visuals().warn_fg_color,
+        ServerStatus::Running => success_color(ui),
+        ServerStatus::Failed => ui.visuals().error_fg_color,
     }
 }
 
@@ -1260,6 +2450,27 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
             .hint_text(hint)
             .desired_width(f32::INFINITY),
     );
+}
+
+fn text_field_changed(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY),
+    )
+    .changed()
+}
+
+fn multiline_field_changed(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::multiline(value)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .desired_rows(3),
+    )
+    .changed()
 }
 
 fn password_field(ui: &mut egui::Ui, label: &str, value: &mut String, show: bool, hint: &str) {
@@ -1365,5 +2576,288 @@ fn render_file_outcome(ui: &mut egui::Ui, label: &str, outcome: &config::FileOut
             "{label}: already up to date ({})",
             outcome.path.display()
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn healthy_report() -> HealthReport {
+        HealthReport {
+            http_status: 200,
+            status: Some("ok".into()),
+            ready: Some(true),
+            backend: Some("faster-whisper".into()),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn panel_round_trips_settings_and_derives_urls() {
+        let settings = LocalServerSettings {
+            program: LocalServerProgram::python(
+                r"C:\Python312\python.exe",
+                vec!["-m".into(), "whisperlivekit".into()],
+            ),
+            backend: "whisper".into(),
+            backend_policy: "simulstreaming".into(),
+            model: "large-v3".into(),
+            language: "de".into(),
+            host: "localhost".into(),
+            port: 9123,
+            extra_args: vec!["--vac".into(), "--extra value".into()],
+            env: BTreeMap::from([
+                ("CUDA_VISIBLE_DEVICES".into(), "-1".into()),
+                ("HF_HUB_OFFLINE".into(), "1".into()),
+            ]),
+        };
+        let panel = LocalServerPanel::from_settings(&settings);
+        assert_eq!(panel.program_kind, ProgramKind::Python);
+        assert_eq!(panel.python_args, "-m whisperlivekit");
+        assert_eq!(
+            panel.build_settings().unwrap(),
+            settings.validated().unwrap()
+        );
+        assert_eq!(
+            panel.derived_urls().unwrap(),
+            (
+                "ws://localhost:9123/v1".to_owned(),
+                "http://localhost:9123/health".to_owned()
+            )
+        );
+
+        let wlk = LocalServerSettings::default();
+        let panel = LocalServerPanel::from_settings(&wlk);
+        assert_eq!(panel.program_kind, ProgramKind::Wlk);
+        assert_eq!(panel.build_settings().unwrap(), wlk);
+        assert_eq!(panel.env, "");
+        assert_eq!(panel.derived_endpoint().unwrap(), "ws://127.0.0.1:8000/v1");
+    }
+
+    #[test]
+    fn parsing_helpers_handle_quotes_env_and_errors() {
+        assert_eq!(split_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            split_args("--vac \"--path C:\\Program Files\\wlk\" '--note x'").unwrap(),
+            vec!["--vac", "--path C:\\Program Files\\wlk", "--note x"]
+        );
+        assert!(split_args("\"unclosed").is_err());
+
+        let env = parse_env_lines("CUDA_VISIBLE_DEVICES=-1\n\nHF_HUB_OFFLINE = 1\n").unwrap();
+        assert_eq!(
+            env.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("-1")
+        );
+        assert_eq!(env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
+        assert_eq!(
+            format_env_lines(&env),
+            "CUDA_VISIBLE_DEVICES=-1\nHF_HUB_OFFLINE=1"
+        );
+        assert!(parse_env_lines("NO_EQUALS").is_err());
+        assert!(parse_env_lines("=value").is_err());
+        assert_eq!(join_args(&["a".into(), "b c".into()]), "a \"b c\"");
+    }
+
+    #[test]
+    fn command_preview_includes_managed_flags_and_env() {
+        let mut settings = LocalServerSettings::default();
+        settings
+            .env
+            .insert("CUDA_VISIBLE_DEVICES".into(), "-1".into());
+        let preview = command_preview(&settings).unwrap();
+        assert!(preview.starts_with("wlk serve --backend faster-whisper"));
+        assert!(preview.contains("--session-idle-timeout 0"));
+        assert!(preview.ends_with("CUDA_VISIBLE_DEVICES=-1"));
+    }
+
+    #[test]
+    fn log_tail_reads_bounded_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wlk.log");
+        assert_eq!(read_log_tail_file(&path, 64), None);
+        std::fs::write(&path, "line1\nline2\n").unwrap();
+        assert_eq!(
+            read_log_tail_file(&path, 64).as_deref(),
+            Some("line1\nline2")
+        );
+        std::fs::write(&path, "0123456789abcdef").unwrap();
+        assert_eq!(read_log_tail_file(&path, 6).as_deref(), Some("abcdef"));
+    }
+
+    #[test]
+    fn panel_status_transitions_follow_worker_results() {
+        let mut panel = LocalServerPanel::default();
+        assert_eq!(panel.status, ServerStatus::Stopped);
+        panel.status = ServerStatus::Starting;
+        panel.pending = Some(ServerOperation::Start);
+        let running = LocalServerState::Running {
+            ownership: local_server::ServerOwnership::Managed,
+            pid: Some(42),
+            log_path: None,
+            health: Some(healthy_report()),
+        };
+        panel.apply_message(ServerMessage::StartFinished {
+            result: Ok(running.clone()),
+            state: running,
+        });
+        assert_eq!(panel.status, ServerStatus::Running);
+        assert_eq!(panel.pending, None);
+        assert!(panel.last_error.is_none());
+        assert!(
+            panel
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("launcher-managed")
+        );
+
+        let failed_state = LocalServerState::Failed {
+            message: "boom".into(),
+            log_path: None,
+        };
+        panel.apply_message(ServerMessage::StartFinished {
+            result: Err("boom".into()),
+            state: failed_state,
+        });
+        assert_eq!(panel.status, ServerStatus::Failed);
+        assert_eq!(panel.last_error.as_deref(), Some("boom"));
+
+        panel.status = ServerStatus::Running;
+        panel.status_refresh_in_flight = true;
+        panel.apply_message(ServerMessage::Refreshed {
+            state: LocalServerState::Stopped,
+        });
+        assert_eq!(panel.status, ServerStatus::Stopped);
+        assert!(!panel.status_refresh_in_flight);
+
+        panel.status = ServerStatus::Running;
+        panel.pending = Some(ServerOperation::Stop);
+        panel.status_refresh_in_flight = true;
+        panel.apply_message(ServerMessage::Refreshed {
+            state: LocalServerState::Stopped,
+        });
+        assert_eq!(panel.status, ServerStatus::Running);
+        let stopped = LocalServerState::Stopped;
+        panel.apply_message(ServerMessage::StopFinished {
+            result: Ok(stopped.clone()),
+            state: stopped,
+        });
+        assert_eq!(panel.status, ServerStatus::Stopped);
+        assert_eq!(panel.pending, None);
+
+        panel.pending = Some(ServerOperation::Stop);
+        let external = LocalServerState::Running {
+            ownership: local_server::ServerOwnership::External,
+            pid: None,
+            log_path: None,
+            health: Some(healthy_report()),
+        };
+        panel.apply_message(ServerMessage::StopFinished {
+            result: Ok(external.clone()),
+            state: external,
+        });
+        assert_eq!(panel.status, ServerStatus::Running);
+    }
+
+    #[test]
+    fn panel_validation_toggles_not_configured_and_test_results() {
+        let mut panel = LocalServerPanel {
+            port: "0".into(),
+            ..LocalServerPanel::default()
+        };
+        panel.on_edited();
+        assert_eq!(panel.status, ServerStatus::NotConfigured);
+        assert!(panel.build_settings().is_err());
+        panel.port = "8123".into();
+        panel.on_edited();
+        assert_eq!(panel.status, ServerStatus::Stopped);
+        assert!(panel.build_settings().is_ok());
+
+        panel.env = "OPENAI_API_KEY=sk-secret".into();
+        panel.on_edited();
+        assert_eq!(panel.status, ServerStatus::NotConfigured);
+        panel.env.clear();
+        panel.on_edited();
+        assert_eq!(panel.status, ServerStatus::Stopped);
+
+        panel.pending = Some(ServerOperation::Test);
+        panel.apply_message(ServerMessage::Tested {
+            result: Ok(healthy_report()),
+        });
+        assert_eq!(panel.status, ServerStatus::Running);
+        assert!(panel.last_error.is_none());
+
+        panel.pending = Some(ServerOperation::Test);
+        panel.apply_message(ServerMessage::Tested {
+            result: Err("health check failed: connection refused".into()),
+        });
+        assert_eq!(panel.status, ServerStatus::Failed);
+        assert!(
+            panel
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("connection refused")
+        );
+        assert_eq!(panel.pending, None);
+    }
+
+    #[test]
+    fn panel_accepts_detected_program_and_reports_missing_detection() {
+        let mut panel = LocalServerPanel {
+            program_kind: ProgramKind::Wlk,
+            program: "missing".into(),
+            pending: Some(ServerOperation::Detect),
+            ..LocalServerPanel::default()
+        };
+        let detected = LocalServerProgram::python(
+            r"C:\venv\Scripts\python.exe",
+            vec!["-m".into(), "whisperlivekit".into()],
+        );
+        let report = DiscoveryReport {
+            candidates: vec![local_server::WlkCandidate {
+                program: detected.clone(),
+                resolved_executable: PathBuf::from(r"C:\venv\Scripts\python.exe"),
+                source: CandidateSource::VenvLocation(PathBuf::from(r"C:\venv")),
+            }],
+            rejected: Vec::new(),
+        };
+        panel.apply_message(ServerMessage::Discovered(report));
+        assert_eq!(panel.pending, None);
+        assert_eq!(panel.program_kind, ProgramKind::Python);
+        assert_eq!(panel.program, r"C:\venv\Scripts\python.exe");
+        assert_eq!(panel.python_args, "-m whisperlivekit");
+        assert!(
+            panel
+                .detect_notice
+                .as_deref()
+                .unwrap_or_default()
+                .contains("venv")
+        );
+        assert_eq!(
+            panel.build_settings().unwrap().program,
+            detected.validated().unwrap()
+        );
+
+        let rejected = local_server::RejectedCandidate {
+            raw: "missing".into(),
+            source: CandidateSource::PathVar,
+            reason: "not found".into(),
+            explicit_override: false,
+        };
+        panel.pending = Some(ServerOperation::Detect);
+        panel.apply_message(ServerMessage::Discovered(DiscoveryReport {
+            candidates: Vec::new(),
+            rejected: vec![rejected],
+        }));
+        assert_eq!(panel.pending, None);
+        assert!(
+            panel
+                .detect_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("No usable")
+        );
     }
 }

@@ -8,6 +8,8 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::validate_model_id;
@@ -1271,6 +1273,7 @@ pub struct LocalServerManager {
     timing: LocalServerTiming,
     state: LocalServerState,
     child: Option<ManagedChild>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl LocalServerManager {
@@ -1281,6 +1284,7 @@ impl LocalServerManager {
             timing: LocalServerTiming::default(),
             state: LocalServerState::Stopped,
             child: None,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1292,6 +1296,17 @@ impl LocalServerManager {
     pub fn with_timing(mut self, timing: LocalServerTiming) -> Self {
         self.timing = timing;
         self
+    }
+
+    /// Share a cancellation token that aborts an in-progress startup wait when set.
+    pub fn with_cancellation(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Token that stops a blocked `start()` promptly when set to `true` (for launcher shutdown).
+    pub fn cancellation_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     pub fn settings(&self) -> &LocalServerSettings {
@@ -1332,6 +1347,14 @@ impl LocalServerManager {
     /// Returns `Ok` only with a healthy state: either an externally started server
     /// (left untouched, `ownership = External`) or a launcher-managed child.
     pub fn start(&mut self) -> Result<LocalServerState, String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            let message = "Local server start was cancelled.".to_owned();
+            self.state = LocalServerState::Failed {
+                message: message.clone(),
+                log_path: None,
+            };
+            return Err(message);
+        }
         let command = match self.settings.command() {
             Ok(command) => command,
             Err(message) => {
@@ -1509,6 +1532,15 @@ impl LocalServerManager {
         let deadline = Instant::now() + self.timing.startup_timeout;
         let mut last_health: Option<String> = None;
         loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.stop_managed_child();
+                let message = "Local server start was cancelled.".to_owned();
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: Some(log_path.clone()),
+                };
+                return Err(message);
+            }
             let exit_check = match self.child.as_mut() {
                 Some(managed) => match managed.child.try_wait() {
                     Ok(Some(status)) => Ok(Some(status)),
@@ -3149,5 +3181,47 @@ mod tests {
         assert_process_dead(root_pid, "dropped root wrapper");
         assert_process_dead(child_pid, "dropped fake child");
         assert_process_dead(grandchild_pid, "dropped fake grandchild");
+    }
+
+    #[test]
+    fn cancellation_token_aborts_startup_and_stops_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_fake_wlk_wrapper(dir.path());
+        let port = reserve_free_port();
+        let log_dir = dir.path().join("logs");
+        let child_pid_file = dir.path().join("child.pid");
+        let mut settings = fake_settings(&wrapper, port, "hang");
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_PID_FILE".into(),
+            child_pid_file.to_string_lossy().into_owned(),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_secs(10)))
+            .with_cancellation(Arc::clone(&cancel));
+        let setter = Arc::clone(&cancel);
+        let pid_file = child_pid_file.clone();
+        let handle = thread::spawn(move || {
+            let _ = read_pid_file(&pid_file);
+            setter.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let error = manager.start().unwrap_err();
+        handle.join().unwrap();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "cancel was slow: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            manager.state(),
+            LocalServerState::Failed { message, .. } if message.contains("cancelled")
+        ));
+        let child_pid = read_pid_file(&child_pid_file);
+        assert_process_dead(child_pid, "cancelled child");
+        assert_eq!(manager.stop().unwrap(), LocalServerState::Stopped);
     }
 }
