@@ -3,9 +3,11 @@
 This branch (`opencode`) is an additive fork of [`lymvista/DeskDive`](https://github.com/lymvista/DeskDive) that adds a small standalone onboarding launcher for OpenCode users:
 
 - **`opencode/launcher/`**: a Rust + egui/eframe desktop wizard that validates an OpenCode API key, chooses an OpenCode desktop model and an explicit live-talk source/model, then saves DeskDive config + credentials through the DeskDive CLI and launches DeskDive.
-- **One isolated upstream patch** in `src/models/brain/transport.rs`: requests to `https://opencode.ai/inference/...` and `/zen/...` send `x-opencode-session: deskdive-<uuid>` and `User-Agent: deskdive-opencode/<version>`, which OpenCode Go requires for routing/prompt caching. Unit test: `opencode_inference_endpoints_send_a_session_id_and_client_user_agent`.
+- **Isolated upstream patches**:
+  - `src/models/brain/transport.rs`: requests to `https://opencode.ai/inference/...` and `/zen/...` send `x-opencode-session: deskdive-<uuid>` and `User-Agent: deskdive-opencode/<version>`, which OpenCode Go requires for routing/prompt caching. Unit test: `opencode_inference_endpoints_send_a_session_id_and_client_user_agent`.
+  - `src/models/wire/realtime.rs`: OpenAI Realtime transcription sessions no longer emit `response.create` when server VAD stops speech. Peers such as WhisperLiveKit reject that event as `unsupported_event` and DeskDive treats the resulting error as fatal. Tests in `tests/realtime_suite.rs`: `standalone_realtime_speech_streams_server_vad_without_creating_a_model_response` (mock peer) and the ignored `real_whisperlivekit_speech_streams_partials_and_final` (real WhisperLiveKit).
 
-Everything else stays under `opencode/`; upstream root files other than `src/models/brain/transport.rs` are not modified.
+Everything else stays under `opencode/`; upstream root files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, and `tests/realtime_suite.rs`.
 
 ## Branch model and upstream sync
 
@@ -72,6 +74,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
    - **External OpenAI Realtime** — model is required (hint `gpt-realtime`), endpoint defaults to `wss://api.openai.com/v1/realtime`, requires an OpenAI API key.
    - **Local compatible realtime** — required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1/realtime`), optional API key.
    - **Local compatible STT** — required model + http/https endpoint (hint `http://127.0.0.1:8080/v1`, `whisper-1` style), optional API key. Voice input feeds the OpenCode desktop model; there are no spoken replies upstream.
+   - **Local live transcription (WebSocket)** — speech-only OpenAI Realtime-compatible transcription server (for example WhisperLiveKit). Required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1`), optional API key. Streaming partials feed the OpenCode desktop model through the desktop speech route; there are no spoken replies upstream.
 3. **Review, save and launch** — shows the exact selection, endpoints, config/state paths, credential names (never values), and launch target:
    - Open DeskDive console (`ui`) with the desktop config
    - Start agent session (`run`) with the desktop config (uses local STT if selected)
@@ -85,7 +88,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
 
 - `~/.config/deskdive/deskdive.toml` — desktop config:
   - `[providers.opencode_desktop]` `kind = "openai-compat"`, endpoint `https://opencode.ai/inference/go/openai/v1` for `opencode-go` models or `https://opencode.ai/inference/openai/v1` for `opencode` Console models, explicit model, `credential_name = "opencode_api_key"`, `api_key_env = "OPENCODE_API_KEY"`.
-  - `[routing]` `brain = "opencode_desktop"`, `decide = "local"`, `motor = "direct"`, `verify = "os"`, and `speech = "disabled"` or `speech = "speech"` for local STT (`[providers.speech]` `kind = "openai-transcribe"` with explicit model/endpoint and optional `credential_name = "speech_api_key"`).
+  - `[routing]` `brain = "opencode_desktop"`, `decide = "local"`, `motor = "direct"`, `verify = "os"`, and `speech = "disabled"`, `speech = "speech"` for local STT (`[providers.speech]` `kind = "openai-transcribe"` with explicit model/endpoint and optional `credential_name = "speech_api_key"`), or `speech = "speech"` for local live transcription (`[providers.speech]` `kind = "openai-realtime"` with ws/wss endpoint, explicit model, and optional `credential_name = "speech_api_key"`).
 - `~/.config/deskdive/deskdive-live.toml` — separate realtime config for Gemini Live / OpenAI Realtime / local compatible realtime (`[providers.live]`, `routing.speech = "passthrough"`, `routing.brain = "live"`). For OpenCode live it saves the intended `kind = "openai-live"`, endpoint `https://opencode.ai/inference/openai/v1`, model, and `credential_name = "opencode_api_key"`; see limitations below.
 - `~/.config/deskdive-opencode/onboarding.toml` — launcher state (choices, endpoints, paths, launch-supported flag); **no secrets**.
 - Credentials (via DeskDive CLI, stored in DeskDive's owner-only `~/.config/deskdive/env`):
@@ -109,6 +112,7 @@ Exit codes from `deskdive` are shown inline; failures never print secret values 
 | External OpenAI Realtime | `deskdive-live.toml` `kind = "openai-realtime"` | `speech = "passthrough"`, `brain = "live"` | Yes (`run`) | Default endpoint `wss://api.openai.com/v1/realtime`; explicit model required. Billed by OpenAI. |
 | Local compatible realtime | `deskdive-live.toml` `kind = "openai-realtime"` | `speech = "passthrough"`, `brain = "live"` | Yes (`run`) | Custom ws/wss endpoint + explicit model; optional key. |
 | Local compatible STT | `deskdive.toml` `[providers.speech] kind = "openai-transcribe"` | `speech = "speech"`, `brain = "opencode_desktop"` | n/a; use `run`/`ui` with desktop config | Voice input only; upstream DeskDive has no TTS output role for chat models, so replies are text/desktop actions. |
+| Local live transcription (WebSocket) | `deskdive.toml` `[providers.speech] kind = "openai-realtime"` | `speech = "speech"`, `brain = "opencode_desktop"` | n/a; use `run`/`ui` with desktop config | Streaming partials from a speech-only OpenAI Realtime-compatible transcription server (e.g. WhisperLiveKit). Voice input only; no TTS replies. |
 
 Pricing/billing notes:
 
@@ -117,6 +121,20 @@ Pricing/billing notes:
 - OpenCode-hosted **realtime, transcription, speech/TTS, image, video, and embedding** models are billed from **Console balance**, not the Go allowance. OpenCode live is expected to be expensive compared with external/local voice; local STT is the simplest supported voice-input path today.
 - Desktop picker restricts to chat models with image input and `chat-completions` support (native protocol or `recommended_api`). Console's translation of other APIs (`messages`, `responses`, `generate-content`) is not enabled for the desktop model in this MVP.
 
+### Local live transcription with WhisperLiveKit
+
+Verified on 2026-12-19 against WhisperLiveKit `main` (commit `22e14b3`): the OpenAI Realtime-compatible `/v1/realtime` transcription endpoint was added after PyPI 0.2.28, so install from git main until a newer release ships it:
+
+```sh
+pip install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
+wlk serve --backend faster-whisper --backend-policy localagreement --model base --lan en --host 127.0.0.1 --port 8000 --session-idle-timeout 0
+```
+
+- In the launcher choose **Local live transcription (WebSocket)**, model `whisper-1` (any label; WLK ignores it and uses its configured backend), endpoint `ws://127.0.0.1:8000/v1`, no API key unless you pass `--api-token`.
+- **Always pass `--session-idle-timeout 0`** (or a value longer than any silent pause). WLK closes a session after 60 s without a *client event* by default, sending `error` (`session_idle_timeout`) and close 1001; DeskDive's 20 s WebSocket protocol ping does not reset that timer, and DeskDive treats the error as fatal. Verified with a 3 s timeout: WLK closed at 3.0 s despite pings; with `0` the session stayed open.
+- `--backend-policy localagreement` is needed to use faster-whisper directly; WLK's default `simulstreaming` policy uses its bundled Whisper/PyTorch backend. On a machine without CUDA runtime DLLs, ctranslate2 may auto-select CUDA and fail on `cublas64_12.dll`; set `CUDA_VISIBLE_DEVICES=-1` to force CPU (used for the protocol verification; GPU latency was not benchmarked).
+- The fork patch suppresses `response.create` on server VAD stop for transcription sessions; WLK rejects any event other than append/commit/clear/session.update with `unsupported_event`. Server VAD boundaries arrive as `SpeechStarted` / `Partial` / `Final` / `SpeechEnded` events in DeskDive.
+
 ### Tests and verification
 
 Unit tests cover catalog parsing/filtering and recommendation order, TOML generation for every source, credential redaction, launcher state (no secrets), atomic writes/backups, and DeskDive CLI argument construction:
@@ -124,6 +142,12 @@ Unit tests cover catalog parsing/filtering and recommendation order, TOML genera
 ```sh
 cd opencode/launcher
 cargo test
+```
+
+Real WhisperLiveKit streaming test (requires a running WLK server and a 16 kHz mono signed 16-bit PCM sample):
+
+```sh
+WLK_PCM=/path/to/sample-16k.pcm cargo test --locked --test realtime_suite real_whisperlivekit -- --ignored --nocapture
 ```
 
 Ignored tests that use the real environment:
@@ -147,7 +171,8 @@ DESKDIVE_BIN=/path/to/deskdive cargo test --test isolated_full_flow -- --ignored
 
 ## Follow-ups
 
-- Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps; research only).
+- Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps). Option B (WhisperLiveKit realtime transcription) is implemented and validated; see "Local live transcription with WhisperLiveKit" above.
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.
-- Keep upstream changes additive and minimal; the only upstream file touched is `src/models/brain/transport.rs`.
+- Optional: make transcription sessions resilient to a peer's application-level idle timeout (e.g. send an allowed no-op event on heartbeat) so WhisperLiveKit works without `--session-idle-timeout 0`; and consider a launcher-managed local server/health check.
+- Keep upstream changes additive and minimal; upstream files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, and `tests/realtime_suite.rs`.
