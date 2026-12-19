@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::catalog::{BillingSource, OPENCODE_LIVE_BASE_URL};
+use crate::local_server::{LocalServerSettings, LocalServerToml};
 pub use crate::paths::ConfigPaths;
 use crate::paths::{GENERATED_HEADER, GENERATED_MARKER};
 
@@ -582,6 +583,8 @@ struct LauncherState<'a> {
     live_config_written: bool,
     desktop_config: String,
     live_config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_server: Option<LocalServerToml>,
 }
 
 pub fn state_toml(
@@ -590,9 +593,23 @@ pub fn state_toml(
     paths: &ConfigPaths,
     live_config_written: bool,
 ) -> Result<String, String> {
+    state_toml_with_local_server(desktop, live, paths, live_config_written, None)
+}
+
+/// Generate launcher state, optionally including the additive `[local_server]` settings table.
+pub fn state_toml_with_local_server(
+    desktop: &DesktopSelection,
+    live: &LiveSource,
+    paths: &ConfigPaths,
+    live_config_written: bool,
+    local_server: Option<&LocalServerSettings>,
+) -> Result<String, String> {
     desktop.validate()?;
     live.validate()?;
     let billing = desktop.billing()?;
+    let local_server = local_server
+        .map(LocalServerToml::from_settings)
+        .transpose()?;
     let state = LauncherState {
         version: 1,
         desktop_provider: &desktop.provider_id,
@@ -608,6 +625,7 @@ pub fn state_toml(
         live_config_written,
         desktop_config: paths.desktop_config.display().to_string(),
         live_config: paths.live_config.display().to_string(),
+        local_server,
     };
     let body =
         toml::to_string(&state).map_err(|e| format!("Could not serialize launcher state: {e}"))?;
@@ -1020,5 +1038,126 @@ mod tests {
         fs::write(&user_file, "version = 1\n").unwrap();
         assert!(remove_generated_file_if_ours(&user_file).unwrap().is_none());
         assert!(user_file.exists());
+    }
+
+    #[test]
+    fn state_toml_round_trips_local_server_settings_without_secrets() {
+        use crate::local_server::{
+            LocalServerProgram, load_local_server_settings, parse_local_server_state,
+        };
+
+        let paths = ConfigPaths::for_home(Path::new("C:/Users/example"));
+        let live = LiveSource::LocalLiveTranscription {
+            model: "whisper-1".into(),
+            endpoint: "ws://127.0.0.1:8123/v1".into(),
+            has_api_key: false,
+        };
+        let settings = LocalServerSettings {
+            program: LocalServerProgram::python(
+                r"C:\Program Files\Python312\python.exe",
+                vec!["-m".into(), "whisperlivekit".into()],
+            ),
+            backend: "faster-whisper".into(),
+            backend_policy: "localagreement".into(),
+            model: "large-v3".into(),
+            language: "en".into(),
+            host: "127.0.0.1".into(),
+            port: 8123,
+            extra_args: vec!["--vac".into()],
+            env: BTreeMap::from([
+                ("CUDA_VISIBLE_DEVICES".into(), "-1".into()),
+                ("HF_HUB_OFFLINE".into(), "1".into()),
+            ]),
+        };
+        let source = state_toml_with_local_server(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            Some(&settings),
+        )
+        .unwrap();
+        assert!(source.starts_with(GENERATED_MARKER));
+        let value = parse(&source);
+        let table = &value["local_server"];
+        assert_eq!(table["program_kind"].as_str(), Some("python"));
+        assert_eq!(
+            table["program"].as_str(),
+            Some(r"C:\Program Files\Python312\python.exe")
+        );
+        assert_eq!(table["program_args"].as_array().map(Vec::len), Some(2));
+        assert_eq!(table["backend"].as_str(), Some("faster-whisper"));
+        assert_eq!(table["backend_policy"].as_str(), Some("localagreement"));
+        assert_eq!(table["model"].as_str(), Some("large-v3"));
+        assert_eq!(table["language"].as_str(), Some("en"));
+        assert_eq!(table["host"].as_str(), Some("127.0.0.1"));
+        assert_eq!(table["port"].as_integer(), Some(8123));
+        assert_eq!(table["extra_args"].as_array().map(Vec::len), Some(1));
+        assert_eq!(table["env"]["CUDA_VISIBLE_DEVICES"].as_str(), Some("-1"));
+        assert_eq!(
+            parse_local_server_state(&source).unwrap(),
+            Some(settings.clone())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onboarding.toml");
+        fs::write(&path, &source).unwrap();
+        assert_eq!(load_local_server_settings(&path).unwrap(), Some(settings));
+
+        assert!(!source.contains("api_key ="));
+        assert!(!source.contains("sk-"));
+        assert!(!source.contains("api-token"));
+        assert!(source.contains("Secrets are not stored here"));
+    }
+
+    #[test]
+    fn state_toml_omits_local_server_when_unset_and_stays_parseable() {
+        use crate::local_server::parse_local_server_state;
+
+        let paths = ConfigPaths::for_home(Path::new("C:/Users/example"));
+        let live = LiveSource::None;
+        let legacy = state_toml(&desktop("opencode-go"), &live, &paths, false).unwrap();
+        let value = parse(&legacy);
+        assert!(value.get("local_server").is_none());
+        assert_eq!(parse_local_server_state(&legacy).unwrap(), None);
+
+        let explicit_none =
+            state_toml_with_local_server(&desktop("opencode-go"), &live, &paths, false, None)
+                .unwrap();
+        assert_eq!(legacy, explicit_none);
+    }
+
+    #[test]
+    fn state_toml_rejects_invalid_local_server_settings() {
+        let paths = ConfigPaths::for_home(Path::new("C:/Users/example"));
+        let live = LiveSource::None;
+        let zero_port = LocalServerSettings {
+            port: 0,
+            ..LocalServerSettings::default()
+        };
+        assert!(
+            state_toml_with_local_server(
+                &desktop("opencode-go"),
+                &live,
+                &paths,
+                false,
+                Some(&zero_port)
+            )
+            .is_err()
+        );
+
+        let secret_env = LocalServerSettings {
+            env: BTreeMap::from([("OPENAI_API_KEY".into(), "sk-secret".into())]),
+            ..LocalServerSettings::default()
+        };
+        let error = state_toml_with_local_server(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            Some(&secret_env),
+        )
+        .unwrap_err();
+        assert!(error.contains("secret"));
     }
 }

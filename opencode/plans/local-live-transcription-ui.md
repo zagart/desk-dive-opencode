@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** planned for the next session (plan-only; no implementation started yet).
+**Status:** in progress — Blocks 1+ executing on 2026-12-19.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -50,7 +50,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 
 ## Coordination log
 
-_Empty._
+- Block 1 — subagent — done — commit `feat(launcher): add local WLK server settings and command builder` — Verify `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` green (CARGO_TARGET_DIR redirected to C: temp because D: was full)
 
 ## Shape reference
 
@@ -60,7 +60,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 
 #### Block 1: Local server settings, state persistence, and WLK command builder
 
-**Status:** pending
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Add a typed local-server settings model for Local live transcription: program path (wlk executable, or Python + args if the user supplies that form), backend (default `faster-whisper`), backend policy (default `localagreement`), model (default `base`), language (default `en`), host (default `127.0.0.1`), port (default `8000`), optional extra args, optional extra environment variables (e.g. `CUDA_VISIBLE_DEVICES=-1`), derived endpoint (`ws://host:port/v1`) and health URL (`http://host:port/health`). Validate fields. Build the `wlk serve ...` argument vector and always include `--session-idle-timeout 0`. Persist settings in launcher state (`~/.config/deskdive-opencode/onboarding.toml`, additive `[local_server]` table, no secrets) and add load/parse support so the launcher can restore saved settings at startup.
 **Process:** none — one-off
@@ -76,7 +76,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`, minimal upstream; no upstream files touched).
 **Records:** none — this fork has no ADR/PDR/CDR record system; owner choices are recorded in `opencode/HANDOVER.md`.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `feat(launcher): add local WLK server settings and command builder`
 
 #### Block 2: WLK discovery, health check, and managed process lifecycle
 
