@@ -88,6 +88,7 @@ Suggested modules:
 2. Follow-up fork patch (separate, after launcher MVP): implement `openai-live` wire adapter for `gpt-live-1.1` OR STT+TTS pipeline for local/external voice; update `deskdive-live.toml` generation and enable OpenCode live launch once supported.
 3. Optional UX: we did not run the full GUI interactively in this headless session; launch logic was verified through the shared `save`/`deskdive::launch` code path (daemon start/status/stop) and unit tests. A quick manual click-through of the release exe on a desktop is worth doing before sharing broadly.
 4. Optional: consider OpenCode-hosted STT (`openai-transcribe` models) as an additional source if tested with DeskDive's transcription client. Remember OpenCode realtime/speech/TTS bill Console balance, not Go allowance.
+5. Local live speech input research (2026-12-19, research only) is in `opencode/LOCAL_SPEECH_INPUT_RESEARCH.md`: local STT server options, model/hardware fit for this workstation, DeskDive integration constraints, and the identified realtime speech `response.create` compatibility gap. Decide the direction in a separate session before implementing.
 
 ## Copy-paste prompt for fresh session
 

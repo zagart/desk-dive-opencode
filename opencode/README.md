@@ -147,6 +147,7 @@ DESKDIVE_BIN=/path/to/deskdive cargo test --test isolated_full_flow -- --ignored
 
 ## Follow-ups
 
+- Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps; research only).
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.
 - Keep upstream changes additive and minimal; the only upstream file touched is `src/models/brain/transport.rs`.
