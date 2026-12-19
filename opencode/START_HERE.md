@@ -271,7 +271,7 @@ An already-running DeskDive daemon keeps its previous input device until it is r
   - the exact error text from the helper window or wizard,
   - the log tail or `%USERPROFILE%\.config\deskdive-opencode\logs\wlk.log` if it is voice/WLK related.
   - **Never include API keys.** Remove or blur them from screenshots and log excerpts.
-- **Technical reference:** [README.md](README.md) (full launcher options, files written, live-talk matrix, WLK install/manual steps, tests), [HANDOVER.md](HANDOVER.md) (fork status and history), and [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local speech notes).
+- **Technical reference:** [README.md](README.md) (full launcher options, files written, live-talk matrix, WLK install/manual steps, local transcription alternatives, tests).
 - **Upstream DeskDive:** <https://github.com/lymvista/DeskDive> — for DeskDive itself rather than this fork's launcher. Issues specific to this fork belong in the fork's issue tracker.
 
 This is an early, additive fork — clear reports with exact messages help a lot.

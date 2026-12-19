@@ -186,6 +186,19 @@ The launcher's Step 2 **Microphone** section appears whenever a live source othe
 
 ### Local live transcription with WhisperLiveKit
 
+#### Why WhisperLiveKit and alternatives considered
+
+WhisperLiveKit was chosen because its speech-only OpenAI Realtime-compatible `/v1/realtime` transcription endpoint matches DeskDive's `openai-realtime` speech route (after the `response.create` patch) and streams true partials from a local server. Do not use the launcher's **Local compatible realtime** option for a transcription-only server: that option writes `deskdive-live.toml` with `speech = "passthrough"` and `brain = "live"`, expecting a full-duplex realtime model to act as the brain. Speech-only local input belongs on the desktop config's `speech` route (**Local live transcription (WebSocket)** or **Local compatible STT**).
+
+Other local options evaluated but not wired as defaults:
+
+- **Local compatible STT (`openai-transcribe`)** with **Ollama** or **whisper.cpp server**: simplest, already launcher-supported voice input, but utterance-at-a-time rather than token-streaming. DeskDive's VAD uploads clips after speech pauses (a speculative upload starts at ~250 ms quiet; the final commit is at ~600 ms quiet), so partials appear only if an upload returns before the speaker resumes. whisper.cpp returns one JSON per WAV (no SSE), ignores the model field, and needs `--inference-path /v1/audio/transcriptions` plus `model = "whisper-1"` (which makes DeskDive skip `stream=true`); Ollama needs a recent 0.40.x+ build and an audio-capable model, and can stream SSE per uploaded clip. Fine for command-style input, not continuous captions.
+- **Speaches, LocalAI, vLLM**: offer HTTP SSE or realtime transcription, but add Docker/uv/WSL-style setup or use a different Realtime dialect. For example, vLLM emits `transcription.delta`/`.done` without `session.updated`, which DeskDive's realtime wire does not accept.
+- **Fork-owned embedded STT (`sherpa-onnx`/ONNX, `whisper-rs`) or a managed sidecar**: viable zero-external-server paths later, but larger scope (FFI/heavy dependencies, model download and licensing, binary size, or process lifecycle).
+- **Windows Voice Typing**: types into the focused app only; no DeskDive speech events or agent-session integration.
+
+Model/hardware notes for the 12 GB RTX 3060 research machine: Whisper large-v3-turbo (~1.6–2.2 GB weights, ~99 languages) and Qwen3-ASR 0.6B/1.7B fit comfortably; Voxtral Mini 4B Realtime BF16 asks for ≥16 GB GPU, so it is not a good fit. Vendor latency/accuracy claims were not independently benchmarked on this machine; compare locally before relying on sub-second partials. If wake-word gating is enabled, the local STT endpoint must be loopback (`127.0.0.1`, `::1`, or `localhost`); LAN endpoints are rejected. The launcher's local server panel manages a configured WLK/Python command only; it does not install WLK or manage whisper.cpp/Ollama servers.
+
 #### One-time WLK install
 
 Verified on 2026-12-19 against WhisperLiveKit `main` (commit `22e14b3`): the OpenAI Realtime-compatible `/v1/realtime` transcription endpoint was added after PyPI 0.2.28, so install from git main until a newer release ships it:
@@ -300,8 +313,7 @@ WLK_BIN=/path/to/wlk cargo test --test real_wlk_managed_lifecycle -- --ignored -
 
 ## Follow-ups
 
-- **Local live transcription UI plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — Blocks 1–5 (managed WLK lifecycle, settings persistence, local-server panel, save/launch orchestration, ignored real WLK lifecycle test + docs) are implemented; Block 6 (owner desktop click-through) remains. The owner desktop click-through should also exercise the Step 2 **Microphone** selector, live level test, persisted named device, and real DeskDive `DESKDIVE_INPUT_DEVICE` launch.
-- Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps). Option B (WhisperLiveKit realtime transcription) is implemented and validated; see "Local live transcription with WhisperLiveKit" above.
+- Optional: broaden local-engine support (launcher-managed whisper.cpp/Ollama, or embedded `sherpa-onnx`/`whisper-rs`) and run GPU latency/quality benchmarking on the RTX 3060.
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.
 - Optional: make transcription sessions resilient to a peer's application-level idle timeout (e.g. send an allowed no-op event on heartbeat) so WhisperLiveKit works without `--session-idle-timeout 0`.
