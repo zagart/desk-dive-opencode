@@ -8,6 +8,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([780.0, 648.0])
             .with_min_inner_size([620.0, 520.0])
             .with_title("DeskDive + OpenCode Setup"),
+        centered: true,
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
