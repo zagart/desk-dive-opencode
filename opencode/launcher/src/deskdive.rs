@@ -263,6 +263,67 @@ pub fn launch_args(target: LaunchTarget, config_path: &Path) -> Vec<OsString> {
     args
 }
 
+/// A spawned interactive DeskDive process whose exit can be monitored.
+#[derive(Debug)]
+pub struct SpawnedInteractive {
+    report: LaunchReport,
+    child: std::process::Child,
+}
+
+impl SpawnedInteractive {
+    pub fn report(&self) -> &LaunchReport {
+        &self.report
+    }
+
+    pub fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait()
+    }
+}
+
+/// Spawn an interactive DeskDive target and keep the child handle for exit monitoring.
+pub fn spawn_interactive(
+    binary: &Path,
+    target: LaunchTarget,
+    config_path: &Path,
+) -> Result<SpawnedInteractive, String> {
+    if target == LaunchTarget::SaveOnly {
+        return Err("No launch target was selected.".into());
+    }
+    if !target.interactive() {
+        return Err("Only interactive DeskDive targets can be monitored.".into());
+    }
+    if !config_path.is_file() {
+        return Err(format!(
+            "Configuration file does not exist: {}",
+            config_path.display()
+        ));
+    }
+    let args = launch_args(target, config_path);
+    let display_args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut command = Command::new(binary);
+    command.args(&args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("Could not launch DeskDive ({})", e.kind()))?;
+    Ok(SpawnedInteractive {
+        report: LaunchReport {
+            program: binary.to_path_buf(),
+            args: display_args,
+            pid: Some(child.id()),
+            stdout: None,
+        },
+        child,
+    })
+}
+
 pub fn launch(
     binary: &Path,
     target: LaunchTarget,
@@ -369,6 +430,19 @@ mod tests {
             ]
         );
         assert!(launch_args(LaunchTarget::SaveOnly, config).is_empty());
+    }
+
+    #[test]
+    fn spawn_interactive_validates_target_and_config_before_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("deskdive");
+        std::fs::write(&binary, b"").unwrap();
+        let config = dir.path().join("deskdive.toml");
+        assert!(spawn_interactive(&binary, LaunchTarget::SaveOnly, &config).is_err());
+        let error = spawn_interactive(&binary, LaunchTarget::DaemonStart, &config).unwrap_err();
+        assert!(error.contains("interactive"), "{error}");
+        let error = spawn_interactive(&binary, LaunchTarget::ConsoleUi, &config).unwrap_err();
+        assert!(error.contains("does not exist"), "{error}");
     }
 
     #[test]

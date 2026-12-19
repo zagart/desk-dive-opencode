@@ -53,6 +53,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 1 — subagent — done — commit `feat(launcher): add local WLK server settings and command builder` — Verify `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` green (CARGO_TARGET_DIR redirected to C: temp because D: was full)
 - Block 2 — subagent — done — commit `feat(launcher): add WLK discovery, health checks, and managed server lifecycle` — Verify green; no leftover test/WLK processes
 - Block 3 — subagent — done — commit `feat(launcher): add local live transcription server panel to step 2` — Verify green
+- Block 4 — subagent — done — commit `feat(launcher): orchestrate managed WLK server across save and launch` — Verify green
 
 ## Shape reference
 
@@ -123,7 +124,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 
 #### Block 4: Save & launch integration with managed server lifecycle
 
-**Status:** pending
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Integrate local-server orchestration into save/launch. When Local live transcription is selected:
 - `Save only`: save config/state/settings; do not start the server.
@@ -144,7 +145,7 @@ Update the review screen/save report to show the server plan/status and log loca
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only orchestration).
 **Records:** none — no durable decision record needed; ownership rules documented in `opencode/README.md` in Block 5.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `feat(launcher): orchestrate managed WLK server across save and launch`
 
 #### Block 5: Real WLK smoke test and documentation
 

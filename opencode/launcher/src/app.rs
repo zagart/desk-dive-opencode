@@ -20,10 +20,13 @@ use crate::config::{
 use crate::deskdive::{self, LaunchTarget};
 use crate::local_server::{
     self, CandidateSource, DiscoveryReport, HealthReport, LocalServerManager, LocalServerProgram,
-    LocalServerSettings, LocalServerState, LocalServerTiming,
+    LocalServerSettings, LocalServerState, LocalServerTiming, ServerOwnership,
 };
 use crate::paths;
-use crate::save::{self, CredentialInput, SavePlan, SaveReport};
+use crate::save::{
+    self, CredentialInput, DeskDiveRuntime, LocalServerPlan, SaveOptions, SavePlan, SaveReport,
+    ServerControl, ServerEnsureResult, ServerLifecycle, ServerOutcome, ServerReport,
+};
 
 const LOCAL_SERVER_STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const LOCAL_SERVER_LOG_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -149,6 +152,7 @@ struct LocalServerPanel {
     detect_notice: Option<String>,
     detect_error: Option<String>,
     load_error: Option<String>,
+    detached_note: Option<String>,
     pending: Option<ServerOperation>,
     status_refresh_in_flight: bool,
     log_refresh_in_flight: bool,
@@ -171,6 +175,10 @@ enum ServerMessage {
         state: LocalServerState,
     },
     Refreshed {
+        state: LocalServerState,
+        detached: bool,
+    },
+    Detached {
         state: LocalServerState,
     },
     LogTail {
@@ -198,7 +206,102 @@ enum ServerCommand {
         settings: Option<LocalServerSettings>,
         ctx: egui::Context,
     },
+    EnsureRunning {
+        settings: LocalServerSettings,
+        reply: Sender<ServerEnsureResult>,
+        ctx: egui::Context,
+    },
+    StopManaged {
+        reply: Option<Sender<Result<LocalServerState, String>>>,
+        ctx: egui::Context,
+    },
+    DetachManaged {
+        reply: Sender<Result<(), String>>,
+        ctx: egui::Context,
+    },
     Shutdown,
+}
+
+struct AppServerControl {
+    tx: Sender<ServerCommand>,
+    ctx: egui::Context,
+    log_path: PathBuf,
+}
+
+fn worker_unavailable_result(log_path: &Path, message: &str) -> ServerEnsureResult {
+    let message = message.to_owned();
+    ServerEnsureResult {
+        state: LocalServerState::Failed {
+            message: message.clone(),
+            log_path: Some(log_path.to_path_buf()),
+        },
+        result: Err(message),
+    }
+}
+
+impl ServerControl for AppServerControl {
+    fn ensure_running(&self, settings: &LocalServerSettings) -> ServerEnsureResult {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(ServerCommand::EnsureRunning {
+                settings: settings.clone(),
+                reply: reply_tx,
+                ctx: self.ctx.clone(),
+            })
+            .is_err()
+        {
+            return worker_unavailable_result(
+                &self.log_path,
+                "Local server worker is unavailable.",
+            );
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => worker_unavailable_result(
+                &self.log_path,
+                "Local server worker stopped before answering.",
+            ),
+        }
+    }
+
+    fn stop_managed(&self) -> Result<LocalServerState, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(ServerCommand::StopManaged {
+                reply: Some(reply_tx),
+                ctx: self.ctx.clone(),
+            })
+            .is_err()
+        {
+            return Err("Local server worker is unavailable.".into());
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| "Local server worker stopped before answering.".to_owned())?
+    }
+
+    fn detach_managed(&self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(ServerCommand::DetachManaged {
+                reply: reply_tx,
+                ctx: self.ctx.clone(),
+            })
+            .is_err()
+        {
+            return Err("Local server worker is unavailable.".into());
+        }
+        reply_rx
+            .recv()
+            .map_err(|_| "Local server worker stopped before answering.".to_owned())?
+    }
+
+    fn log_path(&self) -> Option<PathBuf> {
+        Some(self.log_path.clone())
+    }
 }
 
 pub struct App {
@@ -597,8 +700,18 @@ impl App {
                     "Local live transcription API key (optional)",
                     &self.local_live_key,
                 );
-                if let Err(error) = self.local_server.build_settings() {
-                    errors.push(format!("Local server: {error}"));
+                match self.local_server.build_settings() {
+                    Ok(settings) => {
+                        if let (Some(endpoint), Ok(server_endpoint)) =
+                            (&endpoint, settings.endpoint())
+                            && endpoint != &server_endpoint
+                        {
+                            errors.push(format!(
+                                "Local live transcription endpoint must match the local server endpoint ({server_endpoint}) so DeskDive and the managed server use the same address."
+                            ));
+                        }
+                    }
+                    Err(error) => errors.push(format!("Local server: {error}")),
                 }
                 LiveSource::LocalLiveTranscription {
                     model: model.unwrap_or_default(),
@@ -705,17 +818,36 @@ impl App {
         if launch_target == LaunchTarget::LiveTalk && !live.launch_supported() {
             launch_target = LaunchTarget::ConsoleUi;
         }
+        let local_server = if matches!(live, LiveSource::LocalLiveTranscription { .. }) {
+            match self.local_server.build_settings() {
+                Ok(settings) => Some(settings),
+                Err(error) => {
+                    self.save_state = SaveState::Failed(format!("Local server: {error}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let plan = SavePlan {
             desktop,
             live,
             credentials,
             launch_target,
         };
+        let options = SaveOptions { local_server };
+        let runtime_server: Arc<dyn ServerControl> = Arc::new(AppServerControl {
+            tx: self.server_cmd_tx.clone(),
+            ctx: ctx.clone(),
+            log_path: self.local_server_log_path.clone(),
+        });
+        let mut runtime = DeskDiveRuntime::new(runtime_server);
         self.save_state = SaveState::Running;
         let tx = self.save_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = save::save_and_maybe_launch(&binary, &paths, &plan);
+            let result =
+                save::save_and_maybe_launch_with(&binary, &paths, &plan, &options, &mut runtime);
             let _ = tx.send(SaveMessage(result));
             ctx.request_repaint();
         });
@@ -1186,6 +1318,10 @@ impl App {
             if let Some(detail) = &self.local_server.detail {
                 let weak = ui.visuals().weak_text_color();
                 wrapped_label(ui, detail, Some(weak), false);
+            }
+            if let Some(note) = &self.local_server.detached_note {
+                let color = ui.visuals().warn_fg_color;
+                wrapped_label(ui, note, Some(color), false);
             }
             if let Some(error) = &self.local_server.last_error {
                 let color = ui.visuals().error_fg_color;
@@ -1803,6 +1939,49 @@ impl App {
             }
         });
 
+        if matches!(live, LiveSource::LocalLiveTranscription { .. }) {
+            let plan = LocalServerPlan::for_target(&live, self.launch_target);
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.label(egui::RichText::new("Local server").strong());
+                ui.label(format!("Plan: {}", plan.label()));
+                let endpoint = live.endpoint().unwrap_or("the configured endpoint");
+                let explanation = match plan {
+                    LocalServerPlan::NotRequired => String::new(),
+                    LocalServerPlan::SaveOnly => {
+                        "Save settings only: the local server will not be started.".to_owned()
+                    }
+                    LocalServerPlan::EnsureInteractive => format!(
+                        "Before launch the launcher will reuse a healthy server at {endpoint} or start managed WLK with the saved settings. A launcher-managed server stops when DeskDive exits or when the launcher closes; an externally started server is never stopped."
+                    ),
+                    LocalServerPlan::EnsureDaemonDetached => format!(
+                        "Before launch the launcher will reuse a healthy server at {endpoint} or start managed WLK with the saved settings, then start the daemon. A launcher-managed server stays running after the launcher exits (detached); Stop in the local server panel still stops it while the launcher is open. An externally started server is never stopped."
+                    ),
+                };
+                let weak = ui.visuals().weak_text_color();
+                wrapped_label(ui, &explanation, Some(weak), false);
+                ui.label(format!(
+                    "Current server status: {}",
+                    self.local_server.status.label()
+                ));
+                if let Some(detail) = &self.local_server.detail {
+                    wrapped_label(ui, detail, Some(weak), false);
+                }
+                if let Some(error) = &self.local_server.last_error {
+                    let color = ui.visuals().error_fg_color;
+                    wrapped_label(ui, &format!("Last server error: {error}"), Some(color), false);
+                }
+                if let Some(note) = &self.local_server.detached_note {
+                    let color = ui.visuals().warn_fg_color;
+                    wrapped_label(ui, note, Some(color), false);
+                }
+                ui.label(format!(
+                    "Server log: {}",
+                    self.local_server_log_path.display()
+                ));
+            });
+        }
+
         ui.add_space(10.0);
         ui.separator();
         let running = matches!(self.save_state, SaveState::Running);
@@ -1932,6 +2111,7 @@ impl LocalServerPanel {
             detect_notice: None,
             detect_error: None,
             load_error: None,
+            detached_note: None,
             pending: None,
             status_refresh_in_flight: false,
             log_refresh_in_flight: false,
@@ -2028,10 +2208,12 @@ impl LocalServerPanel {
                 self.status = ServerStatus::Stopped;
                 self.detail = None;
                 self.last_error = None;
+                self.detached_note = None;
             }
             LocalServerState::Starting { .. } => {
                 self.status = ServerStatus::Starting;
                 self.detail = Some(state.detail());
+                self.detached_note = None;
             }
             LocalServerState::Running { .. } => {
                 self.status = ServerStatus::Running;
@@ -2042,6 +2224,7 @@ impl LocalServerPanel {
                 self.status = ServerStatus::Failed;
                 self.detail = None;
                 self.last_error = Some(message.clone());
+                self.detached_note = None;
             }
         }
         self.next_log_refresh_at = Instant::now();
@@ -2138,16 +2321,30 @@ impl LocalServerPanel {
             ServerMessage::Tested { result } => self.apply_test_result(result),
             ServerMessage::StartFinished { result, state } => {
                 self.pending = None;
+                self.detached_note = None;
                 self.apply_action_result(result, &state);
             }
             ServerMessage::StopFinished { result, state } => {
                 self.pending = None;
+                self.detached_note = None;
                 self.apply_action_result(result, &state);
             }
-            ServerMessage::Refreshed { state } => {
+            ServerMessage::Refreshed { state, detached } => {
                 self.status_refresh_in_flight = false;
                 if self.pending.is_none() && self.status == ServerStatus::Running {
                     self.apply_state(&state);
+                    self.detached_note =
+                        (detached && state.is_managed()).then(|| detached_server_note().to_owned());
+                }
+            }
+            ServerMessage::Detached { state } => {
+                if state.is_managed() {
+                    self.status = ServerStatus::Running;
+                    self.detail = Some(state.detail());
+                    self.last_error = None;
+                    self.detached_note = Some(detached_server_note().to_owned());
+                    self.next_log_refresh_at = Instant::now();
+                    self.log_refresh_pending = true;
                 }
             }
             ServerMessage::LogTail { tail } => {
@@ -2164,6 +2361,10 @@ impl Default for LocalServerPanel {
     }
 }
 
+fn detached_server_note() -> &'static str {
+    "Started by the launcher and left detached: this server stays running after the launcher exits. Use Stop while the launcher is open to stop it."
+}
+
 fn spawn_local_server_worker(
     initial_settings: Option<LocalServerSettings>,
     tx: Sender<ServerMessage>,
@@ -2174,6 +2375,7 @@ fn spawn_local_server_worker(
         let mut manager = initial_settings.map(|settings| {
             LocalServerManager::new(settings).with_cancellation(Arc::clone(&cancel))
         });
+        let mut detach_managed = false;
         while let Ok(command) = command_rx.recv() {
             match command {
                 ServerCommand::Detect { saved, ctx } => {
@@ -2194,20 +2396,19 @@ fn spawn_local_server_worker(
                     ctx.request_repaint();
                 }
                 ServerCommand::Start { settings, ctx } => {
+                    detach_managed = false;
                     let mut active = manager.take().unwrap_or_else(|| {
                         LocalServerManager::new(settings.clone())
                             .with_cancellation(Arc::clone(&cancel))
                     });
-                    let result = match active.set_settings(settings.clone()) {
-                        Ok(()) => active.start(),
-                        Err(error) => Err(error),
-                    };
+                    let result = ensure_manager_running(&mut active, &settings);
                     let state = active.state().clone();
                     manager = Some(active);
                     let _ = tx.send(ServerMessage::StartFinished { result, state });
                     ctx.request_repaint();
                 }
                 ServerCommand::Stop { ctx } => {
+                    detach_managed = false;
                     let (result, state) = match manager.as_mut() {
                         Some(active) => (active.stop(), active.state().clone()),
                         None => (Ok(LocalServerState::Stopped), LocalServerState::Stopped),
@@ -2223,14 +2424,103 @@ fn spawn_local_server_worker(
                         .as_mut()
                         .map(LocalServerManager::refresh)
                         .unwrap_or(LocalServerState::Stopped);
-                    let _ = tx.send(ServerMessage::Refreshed { state });
+                    let detached = detach_managed && state.is_managed();
+                    let _ = tx.send(ServerMessage::Refreshed { state, detached });
                     ctx.request_repaint();
                 }
-                ServerCommand::Shutdown => break,
+                ServerCommand::EnsureRunning {
+                    settings,
+                    reply,
+                    ctx,
+                } => {
+                    detach_managed = false;
+                    let mut active = manager.take().unwrap_or_else(|| {
+                        LocalServerManager::new(settings.clone())
+                            .with_cancellation(Arc::clone(&cancel))
+                    });
+                    let result = ensure_manager_running(&mut active, &settings);
+                    let state = active.state().clone();
+                    manager = Some(active);
+                    let _ = tx.send(ServerMessage::StartFinished {
+                        result: result.clone(),
+                        state: state.clone(),
+                    });
+                    let _ = reply.send(ServerEnsureResult { result, state });
+                    ctx.request_repaint();
+                }
+                ServerCommand::StopManaged { reply, ctx } => {
+                    detach_managed = false;
+                    let (result, state) = match manager.as_mut() {
+                        Some(active) => (active.stop(), active.state().clone()),
+                        None => (Ok(LocalServerState::Stopped), LocalServerState::Stopped),
+                    };
+                    let _ = tx.send(ServerMessage::StopFinished {
+                        result: result.clone(),
+                        state: state.clone(),
+                    });
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                    ctx.request_repaint();
+                }
+                ServerCommand::DetachManaged { reply, ctx } => {
+                    let state = manager
+                        .as_ref()
+                        .map(|active| active.state().clone())
+                        .unwrap_or(LocalServerState::Stopped);
+                    let result = if matches!(
+                        state,
+                        LocalServerState::Running {
+                            ownership: ServerOwnership::Managed,
+                            ..
+                        }
+                    ) {
+                        detach_managed = true;
+                        let _ = tx.send(ServerMessage::Detached { state });
+                        Ok(())
+                    } else {
+                        detach_managed = false;
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
+                    ctx.request_repaint();
+                }
+                ServerCommand::Shutdown => {
+                    if detach_managed
+                        && manager
+                            .as_ref()
+                            .is_some_and(|active| active.state().is_managed())
+                    {
+                        if let Some(active) = manager.take() {
+                            // Leave the detached WLK process tree running after the launcher exits.
+                            std::mem::forget(active);
+                        }
+                    } else {
+                        let _ = manager.take();
+                    }
+                    break;
+                }
             }
         }
     });
     (command_tx, handle)
+}
+
+fn ensure_manager_running(
+    active: &mut LocalServerManager,
+    settings: &LocalServerSettings,
+) -> Result<LocalServerState, String> {
+    if active.settings() == settings {
+        active.start()
+    } else {
+        if active.state().is_managed() {
+            let _ = active.stop();
+        }
+        match active.set_settings(settings.clone()) {
+            Ok(()) => active.start(),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn sync_manager_with_settings(
@@ -2516,6 +2806,104 @@ fn live_talk_disabled_reason(live: &LiveSource) -> String {
     }
 }
 
+fn render_server_report(ui: &mut egui::Ui, server: &ServerReport) {
+    if server.plan == LocalServerPlan::NotRequired {
+        return;
+    }
+    ui.separator();
+    ui.label(egui::RichText::new("Local server").strong());
+    ui.label(format!("Plan: {}", server.plan.label()));
+    match &server.outcome {
+        ServerOutcome::NotRequired => {}
+        ServerOutcome::NotStarted => {
+            ui.label(
+                "Local server: not started (Save only). Settings were saved to launcher state.",
+            );
+            if let Some(path) = &server.log_path {
+                ui.label(format!("Server log: {}", path.display()));
+            }
+        }
+        ServerOutcome::Ready { state, lifecycle } => {
+            let color = if state.is_healthy() {
+                success_color(ui)
+            } else {
+                ui.visuals().error_fg_color
+            };
+            wrapped_label(
+                ui,
+                &format!("Local server: {} — {}", state.label(), state.detail()),
+                Some(color),
+                false,
+            );
+            let note = match lifecycle {
+                ServerLifecycle::External => {
+                    "Reusing an externally started server; the launcher will not stop it."
+                }
+                ServerLifecycle::StopWhenInteractiveExits => {
+                    "The launcher-managed server stops when the launched DeskDive process exits or when the launcher closes."
+                }
+                ServerLifecycle::StopWhenLauncherCloses => {
+                    "The launcher-managed server stays owned by the launcher until it closes (or until you press Stop)."
+                }
+                ServerLifecycle::Detached => {
+                    "Detached: the launcher-managed server keeps running after the launcher exits. Use Stop in the local server panel while the launcher is open, or stop the process after closing."
+                }
+            };
+            let note_color = if *lifecycle == ServerLifecycle::Detached {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            wrapped_label(ui, note, Some(note_color), false);
+            let managed_log = state
+                .log_path()
+                .map(Path::to_path_buf)
+                .or_else(|| server.log_path.clone());
+            if *lifecycle == ServerLifecycle::External {
+                match &server.log_path {
+                    Some(path) => ui.label(format!(
+                        "External server (no launcher-managed log). Launcher log path when managed: {}",
+                        path.display()
+                    )),
+                    None => ui.label("External server (no launcher-managed log)."),
+                };
+            } else if let Some(path) = managed_log {
+                ui.label(format!("Server log: {}", path.display()));
+            }
+        }
+        ServerOutcome::Stopped { reason } => {
+            let color = ui.visuals().warn_fg_color;
+            wrapped_label(
+                ui,
+                &format!("Local server stopped: {reason}"),
+                Some(color),
+                false,
+            );
+            if let Some(path) = &server.log_path {
+                ui.label(format!("Server log: {}", path.display()));
+            }
+        }
+        ServerOutcome::Failed { message, log_path } => {
+            let color = ui.visuals().error_fg_color;
+            wrapped_label(
+                ui,
+                &format!("Local server failed: {message}"),
+                Some(color),
+                false,
+            );
+            wrapped_label(
+                ui,
+                "DeskDive was not launched. Saved configuration was left intact.",
+                Some(color),
+                false,
+            );
+            if let Some(path) = log_path.as_ref().or(server.log_path.as_ref()) {
+                ui.label(format!("Server log: {}", path.display()));
+            }
+        }
+    }
+}
+
 fn render_save_report(ui: &mut egui::Ui, report: &SaveReport) {
     ui.group(|ui| {
         ui.label(egui::RichText::new("Saved").strong());
@@ -2544,6 +2932,7 @@ fn render_save_report(ui: &mut egui::Ui, report: &SaveReport) {
             ui.label("No live config file was written for this source.");
         }
         render_file_outcome(ui, "Launcher state", &report.state_write);
+        render_server_report(ui, &report.server);
         match &report.launch {
             None => {}
             Some(Ok(launch)) => {
@@ -2727,6 +3116,7 @@ mod tests {
         panel.status_refresh_in_flight = true;
         panel.apply_message(ServerMessage::Refreshed {
             state: LocalServerState::Stopped,
+            detached: false,
         });
         assert_eq!(panel.status, ServerStatus::Stopped);
         assert!(!panel.status_refresh_in_flight);
@@ -2736,6 +3126,7 @@ mod tests {
         panel.status_refresh_in_flight = true;
         panel.apply_message(ServerMessage::Refreshed {
             state: LocalServerState::Stopped,
+            detached: false,
         });
         assert_eq!(panel.status, ServerStatus::Running);
         let stopped = LocalServerState::Stopped;
@@ -2859,5 +3250,42 @@ mod tests {
                 .unwrap_or_default()
                 .contains("No usable")
         );
+    }
+
+    #[test]
+    fn panel_shows_detached_note_for_managed_server_until_stopped() {
+        let mut panel = LocalServerPanel::default();
+        let managed = LocalServerState::Running {
+            ownership: local_server::ServerOwnership::Managed,
+            pid: Some(77),
+            log_path: Some(PathBuf::from("wlk.log")),
+            health: Some(healthy_report()),
+        };
+        panel.apply_message(ServerMessage::Detached {
+            state: managed.clone(),
+        });
+        assert_eq!(panel.status, ServerStatus::Running);
+        assert!(
+            panel
+                .detached_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("detached")
+        );
+
+        panel.apply_message(ServerMessage::Refreshed {
+            state: managed,
+            detached: true,
+        });
+        assert!(panel.detached_note.is_some());
+
+        panel.pending = Some(ServerOperation::Stop);
+        let stopped = LocalServerState::Stopped;
+        panel.apply_message(ServerMessage::StopFinished {
+            result: Ok(stopped.clone()),
+            state: stopped,
+        });
+        assert_eq!(panel.status, ServerStatus::Stopped);
+        assert!(panel.detached_note.is_none());
     }
 }
