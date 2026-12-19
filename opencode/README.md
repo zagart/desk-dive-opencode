@@ -171,6 +171,7 @@ DESKDIVE_BIN=/path/to/deskdive cargo test --test isolated_full_flow -- --ignored
 
 ## Follow-ups
 
+- **Next session plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — make WhisperLiveKit server management part of the launcher UI (auto-manage process start/health/stop, auto-detect + path picker, status/logs, launcher-only).
 - Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps). Option B (WhisperLiveKit realtime transcription) is implemented and validated; see "Local live transcription with WhisperLiveKit" above.
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.

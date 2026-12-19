@@ -1,0 +1,182 @@
+# Plan: Launcher-managed local live transcription (WhisperLiveKit)
+
+**Status:** planned for the next session (plan-only; no implementation started yet).
+**Date:** 2026-12-19
+
+## Outcome, acceptance, and decision rights
+
+**Outcome:** Selecting **Local live transcription (WebSocket)** in the launcher becomes a user-friendly flow. The launcher finds or accepts a WhisperLiveKit (WLK) installation, builds the correct server command, starts and health-checks the server, shows clear status/errors/logs, and stops the process it started when appropriate. The user no longer has to keep a separate terminal open running `wlk serve`.
+
+**Constraints:**
+- Fork policy from `opencode/HANDOVER.md`: keep changes additive under `opencode/`; no new upstream DeskDive edits for this feature (the wire fix is already done).
+- No new heavy dependencies in the launcher unless unavoidable; reuse `ureq`, `std::process`, and the existing egui background-thread + mpsc pattern.
+- Keep secrets out of TOML/state files; keep existing launcher options and tests green.
+- Windows is the primary test platform; keep the code cross-platform where practical.
+
+**Acceptance criteria:**
+- Step 2 shows a **Local live transcription server** panel when Local live transcription is selected: program path (auto-detected or picked), backend/model/language/port settings, derived endpoint/health URLs, status (`Not configured` / `Stopped` / `Starting` / `Running` / `Failed`), last error/log tail, and Test/Start/Stop actions.
+- Settings persist in launcher state (no secrets) and reload on startup.
+- `Save & launch` for interactive targets (`ui`, `run`) ensures the server is healthy before launching DeskDive: it reuses an already-healthy external server, otherwise starts a managed WLK process, waits for `/health`, and surfaces failures inline without losing saved config. A server started by the launcher is stopped when the launched DeskDive process exits or the launcher closes.
+- `Save only` saves settings without starting the server. `Daemon start` starts/ensures the server and leaves it running after the launcher exits (detached), with a clear note and a Stop button while the launcher is open.
+- The launcher always passes `--session-idle-timeout 0` in its generated WLK command (and still allows extra custom args).
+- Tests cover settings/arg building, health checking, managed start/stop lifecycle with fakes, and save/launch orchestration; real-WLK ignored test verifies managed start/stop; `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --all -- --check` pass.
+- Docs (`opencode/README.md`, `opencode/HANDOVER.md`, `opencode/LOCAL_SPEECH_INPUT_RESEARCH.md`) describe the new workflow and troubleshooting.
+
+**Decision rights:** Owner answered the pre-plan gate on 2026-12-19:
+- **Server control:** Auto-manage the WLK process (start/health-check/stop), not detect-and-guide only, not an OS service.
+- **WLK setup:** Auto-detect existing WLK/venv installs plus a path picker and stored command settings; no built-in WLK installer wizard and no whisper.cpp engine in this plan.
+- **Where control lives:** Launcher only; no DeskDive runtime/TUI server management.
+
+**Standing directive:** Implement the plan in the next session; owner does the final desktop click-through.
+
+## Summary
+
+6 blocks (5 implementation/docs blocks delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
+
+## Delegation
+
+- **Eligible:** Blocks 1–5 — subagent; the session coordinator verifies and commits each block.
+- **Owner-only:** Block 6 — manual desktop click-through and acceptance (ratification).
+- **Parallel:** None initially; Blocks 1 → 2 → 3 → 4 → 5 are serial because they share `local_server.rs`, `app.rs`, and `save.rs`.
+- **Fallback:** `../assets/delegation.md#tooling-and-fallback` is not present in this global skills install; if subagents are unavailable, the session coordinator executes the blocks directly in order.
+
+## Stopping points
+
+- Before Block 6 — owner must manually click through the launcher on the desktop and accept the UX; tests cannot settle this.
+
+## Decision queue
+
+_Empty._ All material owner choices were resolved before drafting (see Decision rights above). Local implementation choices (e.g., exact candidate search paths, log file location, UI layout) stay with the implementing blocks.
+
+## Coordination log
+
+_Empty._
+
+## Shape reference
+
+This fork has no `docs/project-shape.md`; the shape reference is the fork policy and product direction in `opencode/HANDOVER.md` plus the launcher contract in `opencode/README.md`.
+
+## Blocks
+
+#### Block 1: Local server settings, state persistence, and WLK command builder
+
+**Status:** pending
+**Delegate:** subagent
+**Scope:** Add a typed local-server settings model for Local live transcription: program path (wlk executable, or Python + args if the user supplies that form), backend (default `faster-whisper`), backend policy (default `localagreement`), model (default `base`), language (default `en`), host (default `127.0.0.1`), port (default `8000`), optional extra args, optional extra environment variables (e.g. `CUDA_VISIBLE_DEVICES=-1`), derived endpoint (`ws://host:port/v1`) and health URL (`http://host:port/health`). Validate fields. Build the `wlk serve ...` argument vector and always include `--session-idle-timeout 0`. Persist settings in launcher state (`~/.config/deskdive-opencode/onboarding.toml`, additive `[local_server]` table, no secrets) and add load/parse support so the launcher can restore saved settings at startup.
+**Process:** none — one-off
+**Requires:** nothing
+**Blocked by:** none
+**Write scope:** `opencode/launcher/src/local_server.rs` (new), `opencode/launcher/src/config.rs`, `opencode/launcher/src/lib.rs`, `opencode/launcher/src/paths.rs` (only if a new path helper is needed)
+**Context:** `opencode/HANDOVER.md`; `opencode/README.md` section "Local live transcription with WhisperLiveKit"; `opencode/launcher/src/config.rs` (existing `LiveKind`/`LiveSource`, `desktop_config_toml`, `state_toml`, `write_generated_file`, tests style); `opencode/launcher/src/paths.rs`. Verified WLK invocation: `wlk serve --backend faster-whisper --backend-policy localagreement --model base --lan en --host 127.0.0.1 --port 8000 --session-idle-timeout 0`; endpoint `ws://127.0.0.1:8000/v1`; health `GET http://127.0.0.1:8000/health` returns `{"status":"ok","backend":"faster-whisper","ready":true}`. `state_toml` is currently write-only; add a parse/load path without breaking existing generated files.
+**Tasks:**
+1. Define settings/validation structs and defaults; derive endpoint/health URLs from host/port.
+2. Implement argument builder with mandatory `--session-idle-timeout 0`, backend/model/language/host/port flags, and optional extra args/env.
+3. Extend state TOML generation/parsing with the additive local-server table (no secrets) and tests for round-trip.
+4. Add unit tests: default args, custom backend/model/port, idle-timeout flag always present, invalid host/port/model rejected, state has no secrets.
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`, minimal upstream; no upstream files touched).
+**Records:** none — this fork has no ADR/PDR/CDR record system; owner choices are recorded in `opencode/HANDOVER.md`.
+**Commit:** `conventional-commit` — fill with the commit subject.
+
+#### Block 2: WLK discovery, health check, and managed process lifecycle
+
+**Status:** pending
+**Delegate:** subagent
+**Scope:** Implement the runtime part of `local_server`: discover candidate WLK installations (env overrides such as `WLK_BIN`/`WLK_PYTHON`, `wlk` on PATH, common venv locations, plus saved path) and validate them; perform a bounded HTTP health check against the health URL using `ureq`; spawn WLK with stdout/stderr captured to a log file under `~/.config/deskdive-opencode/logs/`; wait for health with a timeout while detecting early child exit; track ownership; stop a managed child (including child tree on Windows) and never stop an externally started healthy server. Support optional extra env vars (e.g. `CUDA_VISIBLE_DEVICES=-1`). Expose a status/state API suitable for the UI and save orchestrator, with a `Drop`/explicit stop path so the launcher does not leave orphans.
+**Process:** none — one-off
+**Requires:** Block 1
+**Blocked by:** none
+**Write scope:** `opencode/launcher/src/local_server.rs`, `opencode/launcher/tests/` (new test file if needed), `opencode/launcher/Cargo.toml` only if a dependency is unavoidable (prefer existing `ureq`)
+**Context:** Block 1 `local_server` API and settings; `opencode/launcher/src/deskdive.rs` process-spawn patterns (`CREATE_NO_WINDOW`, `CREATE_NEW_CONSOLE`, output summarization); `opencode/README.md` WLK section; verified WLK behavior (health JSON, `--session-idle-timeout 0` requirement, CPU-only `CUDA_VISIBLE_DEVICES=-1` workaround). Existing WLK install for manual verification: `%LOCALAPPDATA%\Temp\opencode\wlk-venv\Scripts\wlk.exe` with sample audio in the same temp folder.
+**Tasks:**
+1. Implement candidate discovery and path validation; keep it deterministic and testable with temp files.
+2. Implement health check with short timeout and JSON status/ready parsing.
+3. Implement managed spawn with log capture, readiness polling/timeout, early-exit error reporting, and stop/kill-tree behavior.
+4. Add tests using fake health servers and fake child scripts/processes: healthy external reuse, successful start/stop, startup failure (missing binary, early exit, timeout), no orphan child left after stop.
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`; confirm tests leave no child processes behind.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`, no upstream edits).
+**Records:** none — fork has no record system; operational details go in `opencode/README.md` in Block 5.
+**Commit:** `conventional-commit` — fill with the commit subject.
+
+#### Block 3: Launcher UI for the local live transcription server
+
+**Status:** pending
+**Delegate:** subagent
+**Scope:** Add the server panel to step 2 when **Local live transcription (WebSocket)** is selected: editable WLK program path with **Auto-detect** action, backend/model/language/port fields with defaults, derived endpoint/health display, optional extra args/env fields, status indicator (`Not configured` / `Stopped` / `Starting` / `Running` / `Failed` with last error), command preview, log tail, and **Test** / **Start** / **Stop** buttons. Run health/start/stop on background threads using the existing mpsc channel pattern so the UI stays responsive. Restore saved local-server settings at startup. Keep step 2 validation gating Review on valid settings; an in-progress server start should show progress without freezing.
+**Process:** none — one-off
+**Requires:** Blocks 1, 2
+**Blocked by:** none
+**Write scope:** `opencode/launcher/src/app.rs` (and `opencode/launcher/src/local_server.rs` only for small UI-facing helpers)
+**Context:** `opencode/launcher/src/app.rs` (`App` fields, `poll_workers`, `maybe_auto_validate`, background worker pattern in `spawn_validation`/`start_save`, `render_live_fields`, `build_live_source`, `render_review`, `live_kind_is_launchable`); `opencode/launcher/src/local_server.rs` (Blocks 1–2); `opencode/launcher/src/config.rs` state load/save.
+**Tasks:**
+1. Add app state fields for local-server settings, worker channels, status, last error, and log tail.
+2. Implement auto-detect and field editing; derive endpoint/health and keep them in sync with host/port.
+3. Implement Test/Start/Stop actions and status updates via background messages; refresh log tail on demand/periodically while running.
+4. Wire settings into launcher state persistence (with Block 1/4) and keep existing live-source UI unchanged for other options.
+5. Add tests for extracted UI-state transition logic if practical.
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only UI change).
+**Records:** none — no durable decision record needed.
+**Commit:** `conventional-commit` — fill with the commit subject.
+
+#### Block 4: Save & launch integration with managed server lifecycle
+
+**Status:** pending
+**Delegate:** subagent
+**Scope:** Integrate local-server orchestration into save/launch. When Local live transcription is selected:
+- `Save only`: save config/state/settings; do not start the server.
+- `Console UI` / `Agent session`: ensure a healthy server at the endpoint first (reuse an externally started healthy server; otherwise start managed WLK with saved settings); on server failure show the error inline and do not silently launch with broken speech; record server outcome in the save report. Stop a managed server when the launched DeskDive interactive process exits or the launcher closes.
+- `Daemon start`: ensure the server is running, start the daemon, and leave a managed WLK process running after the launcher exits (detached) with a clear UI note; Stop button still works while the launcher is open.
+Update the review screen/save report to show the server plan/status and log location; keep existing `LiveTalk`/other source behavior unchanged. Ensure `save_and_maybe_launch` remains testable with injected process/server operations where practical.
+**Process:** none — one-off
+**Requires:** Blocks 1–3
+**Blocked by:** none
+**Write scope:** `opencode/launcher/src/save.rs`, `opencode/launcher/src/deskdive.rs`, `opencode/launcher/src/app.rs`, `opencode/launcher/tests/` (orchestration tests)
+**Context:** `opencode/launcher/src/save.rs` (`SavePlan`, `SaveReport`, `save_and_maybe_launch`, existing tests); `opencode/launcher/src/deskdive.rs` (`LaunchTarget`, `launch`, interactive vs non-interactive spawn behavior, Windows creation flags); `opencode/launcher/src/app.rs` (start_save, render_review, render_save_report); Block 2/3 APIs; `opencode/README.md` live-talk matrix and daemon notes.
+**Tasks:**
+1. Define server ownership/lifecycle rules per launch target and implement them in the save/launch path.
+2. Surface server start/health failures clearly in the save report/UI; keep saved files intact.
+3. Monitor interactive DeskDive child exit and stop the managed server; handle launcher exit cleanup; detach for daemon start.
+4. Update review/save report rendering.
+5. Add tests with fake server/child operations: reuse external healthy server, start+stop managed server, failure path, Save-only no-start, daemon detach behavior.
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only orchestration).
+**Records:** none — no durable decision record needed; ownership rules documented in `opencode/README.md` in Block 5.
+**Commit:** `conventional-commit` — fill with the commit subject.
+
+#### Block 5: Real WLK smoke test and documentation
+
+**Status:** pending
+**Delegate:** subagent
+**Scope:** Add an ignored launcher integration test (e.g. `real_wlk_managed_lifecycle`) that uses the `local_server` module to start WLK from `WLK_BIN` (or auto-detected path), waits for health, asserts Running, stops it, and verifies the process/port is gone. Update `opencode/README.md` with the user workflow: one-time WLK install/path configuration, auto-detect and path picker, Start/Stop/Test/status/logs, no manual server terminal needed, `--session-idle-timeout 0` handled automatically, daemon-detach behavior, log location, troubleshooting (CUDA DLLs, WLK install from git main). Update `opencode/HANDOVER.md` status/next steps and add a note in `opencode/LOCAL_SPEECH_INPUT_RESEARCH.md` §9. If the existing temp WLK venv is still available, run the ignored test against it and record the result.
+**Process:** none — one-off
+**Requires:** Blocks 1–4
+**Blocked by:** none
+**Write scope:** `opencode/launcher/tests/` (new ignored test), `opencode/README.md`, `opencode/HANDOVER.md`, `opencode/LOCAL_SPEECH_INPUT_RESEARCH.md`
+**Context:** `opencode/README.md` "Local live transcription with WhisperLiveKit" and "Tests and verification"; `opencode/HANDOVER.md` current status/next steps; verified WLK command/health/idle-timeout behavior; existing temp WLK venv path `%LOCALAPPDATA%\Temp\opencode\wlk-venv` (may be recreated with `pip install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`).
+**Tasks:**
+1. Add the ignored managed-lifecycle test and document how to run it.
+2. Update README/HANDOVER/research notes for the new launcher-managed workflow and troubleshooting.
+3. Run `cargo test`, clippy, fmt; run the ignored lifecycle test if WLK is available (and keep the root real WLK speech test passing).
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`; ignored real WLK lifecycle test passes when WLK is available.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy; docs remain under `opencode/`.
+**Records:** none — fork has no record system; the workflow lives in `opencode/README.md`.
+**Commit:** `conventional-commit` — fill with the commit subject.
+
+#### Block 6: Owner desktop acceptance
+
+**Status:** pending
+**Delegate:** owner — manual desktop click-through and acceptance (ratification).
+**Scope:** Rebuild the release launcher, run it on Windows, select Local live transcription, verify auto-detect/path picker, Test/Start/Stop/status/log tail, Save & launch with WLK managed automatically (no manual terminal), and confirm the UX meets expectations. Report any fixes needed.
+**Process:** none — one-off
+**Requires:** Blocks 1–5
+**Blocked by:** none
+**Write scope:** none — feedback only; follow-up fixes reopen/add blocks.
+**Context:** updated `opencode/README.md` workflow; rebuilt `opencode/launcher/target/release/deskdive-opencode-launcher.exe`; `opencode/HANDOVER.md`.
+**Tasks:**
+1. Rebuild the release launcher (use a target dir with free disk space if `D:` is still tight).
+2. Run the click-through and report acceptance or issues.
+**Verify:** manual desktop click-through; owner acceptance.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy.
+**Records:** none — acceptance is recorded in the session summary/HANDOVER update, not a record file.
+**Commit:** none — owner acceptance/report-only block.
