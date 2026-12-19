@@ -1,6 +1,6 @@
 # Handover — desk-dive-opencode
 
-**Status:** fresh session handover. Fork exists, branch created, first minimal upstream patch is committed on `opencode` and tested (`opencode_inference_endpoints_send` passes). Launcher not started yet.
+**Status:** launcher MVP implemented and verified. Fork exists, branch `opencode` has the minimal upstream transport patch plus the standalone `opencode/launcher` egui crate, tests, and `opencode/README.md`.
 
 ## Repo and branch model
 
@@ -51,9 +51,19 @@
 - Patch to `src/models/brain/transport.rs` (committed on `opencode`):
   - For `opencode.ai` endpoints whose path starts with `/inference/` or `/zen/`, `Transport::new` now adds `x-opencode-session: deskdive-<uuid>` and `User-Agent: deskdive-opencode/<version>` headers.
   - Added unit test `opencode_inference_endpoints_send_a_session_id_and_client_user_agent` in `transport.rs`; verified passing (`cargo test --locked --lib opencode_inference_endpoints_send`).
-- `opencode/HANDOVER.md` added. `opencode/` otherwise empty; no launcher code yet.
+- `opencode/HANDOVER.md` added.
 
-## Planned launcher design (not implemented yet)
+## Launcher MVP implemented
+
+- `opencode/launcher/` standalone Cargo project (`[workspace]`, Rust 1.95+ for eframe 0.38.1): `catalog.rs` (OpenCode Console catalog fetch/filter, auth.json load, key validation), `config.rs` (DeskDive v1 TOML generation, launcher state, validators, atomic writes/backups), `deskdive.rs` (binary lookup, `credential set --stdin`, UI/run/daemon launch), `save.rs` (save orchestrator), `app.rs` + `main.rs` (3-step egui wizard), `paths.rs`.
+- Screen 1 validates the OpenCode key against `/console/api/v1/models` (debounced auto-validation + button/Enter; optional load from `~/.local/share/opencode/auth.json`; key never displayed in errors or written to config).
+- Screen 2 filters desktop candidates (`chat`, image input, `chat-completions`, providers `opencode-go`/`opencode`, recommends `opencode-go/deepseek-v4.1-flash`, shows Go allowance vs Console balance) and requires an **explicit** live source choice: None, OpenCode live (`gpt-live-1.1`), external Gemini Live, external OpenAI Realtime, local compatible realtime, local compatible STT. Model fields are explicit; external keys are collected; local key optional.
+- Screen 3 reviews selections/paths/credential names/binary, stores credentials via `deskdive credential set <name> --stdin`, writes `deskdive.toml`, `deskdive-live.toml` (when realtime source selected), and `~/.config/deskdive-opencode/onboarding.toml` (no secrets) with backups + atomic writes, then launches `ui`, `run`, or `daemon start` (new console on Windows for interactive targets).
+- OpenCode live config is saved with intended `kind = "openai-live"` + endpoint/model + credential reference; live launch is disabled with explicit UI note until the `openai-live` wire adapter exists. Local STT goes into desktop config (`[providers.speech] kind = "openai-transcribe"` + `routing.speech = "speech"`).
+- Tests: 20 unit tests + ignored real-env tests (`real_key_catalog_smoke`, `deskdive_compat`, `real_key_smoke`, `isolated_full_flow`). Verified in an isolated HOME/USERPROFILE with the real key (never printed): catalog fetch, generated configs accepted by DeskDive (`config show`), credential storage/list via CLI, daemon start/status/stop via launcher helper, and real Go/Console inference calls (Go with session header + UA bills `go-plus`; Console reports `balance`). `isolated_full_flow` was stopped after proving `daemon start`; on Windows existing daemon must be stopped temporarily because IPC pipe is per-user, not per-HOME.
+- `/opencode/README.md` documents fork/branch model, launcher build/run, files written, credential names, live-talk matrix/limitations, pricing notes, and tests.
+
+## Planned launcher design (original notes, implemented)
 
 Create `opencode/launcher/` as its own Cargo project with `[workspace]`; package/binary e.g. `deskdive-opencode` / `deskdive-opencode-launcher`. Suggested deps: `eframe`/`egui` (currently 0.38.1), `ureq` 2.x or `reqwest` blocking (rustls), `serde`, `serde_json`, `toml` (confirm latest versions via cargo). Add `opencode/launcher/.gitignore` for `/target`.
 
@@ -74,11 +84,10 @@ Suggested modules:
 
 ## Next steps
 
-1. Start with the launcher: verify branch/remote state, run `cargo fmt --all --check` and `cargo clippy --locked --all-targets -- -D warnings` if needed. Consider verifying a tiny DeskDive standalone run using a temp config pointing `opencode_desktop` at the Go endpoint with `credential_name` to prove the header patch works end-to-end.
-2. Create the `opencode/launcher` egui crate (catalog, config, deskdive helpers, UI), add unit tests for catalog filtering + TOML generation, compile/test on Windows (`cargo test`, `cargo build --release` inside `opencode/launcher`; note first build fetches eframe/egui and takes a while).
-3. Run launcher against the real key to verify catalog fetch, config generation, credential storage, and launching `deskdive ui`/`daemon start` with the generated config. Do not print the key.
-4. Write `opencode/README.md` (fork purpose, branch model, upstream sync steps, launcher build/run, live-talk matrix/limitations, pricing note that OpenCode realtime/speech/TTS bill Console balance, not Go allowance). Push `opencode` branch; optionally set fork default branch to `opencode` (`gh repo edit zagart/desk-dive-opencode --default-branch opencode`).
-5. Follow-up fork patch (separate, after launcher MVP): implement `openai-live` wire adapter for `gpt-live-1.1` OR STT+TTS pipeline for local/external voice; update `deskdive-live.toml` generation once supported.
+1. Commit and push the launcher work on `opencode` (optional: set fork default branch to `opencode` with `gh repo edit zagart/desk-dive-opencode --default-branch opencode`).
+2. Follow-up fork patch (separate, after launcher MVP): implement `openai-live` wire adapter for `gpt-live-1.1` OR STT+TTS pipeline for local/external voice; update `deskdive-live.toml` generation and enable OpenCode live launch once supported.
+3. Optional UX: we did not run the full GUI interactively in this headless session; launch logic was verified through the shared `save`/`deskdive::launch` code path (daemon start/status/stop) and unit tests. A quick manual click-through of the release exe on a desktop is worth doing before sharing broadly.
+4. Optional: consider OpenCode-hosted STT (`openai-transcribe` models) as an additional source if tested with DeskDive's transcription client. Remember OpenCode realtime/speech/TTS bill Console balance, not Go allowance.
 
 ## Copy-paste prompt for fresh session
 
