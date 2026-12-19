@@ -1,7 +1,7 @@
 # Local live speech input — research notes
 
 **Date:** 2026-12-19  
-**Scope:** Research only (no implementation). Goal: identify practical ways to give DeskDive in this fork local, live microphone speech-to-text input feeding the OpenCode desktop model. Decisions and implementation belong in a separate session.
+**Scope:** Research snapshot (2026-12-19) plus implementation status. Goal: identify practical ways to give DeskDive in this fork local, live microphone speech-to-text input feeding the OpenCode desktop model. Option B (WhisperLiveKit realtime transcription) was chosen and implemented in this session; see §9 for the implementation status and validation results.
 
 **Machine snapshot used for hardware fit:** Windows, NVIDIA GeForce RTX 3060 (12,288 MiB VRAM), 32 GB RAM, Python 3.12.5, `ffmpeg` on PATH, `numpy` + `onnxruntime` installed; `wsl.exe` present; `docker`, `uv`, and `ollama` not on PATH; no local STT server listening; DeskDive config currently has `routing.speech = "disabled"` and launcher state `live_source = "none"`.
 
@@ -101,24 +101,24 @@ Quality/latency figures in vendor blogs were not independently benchmarked on th
 
 ## 5. Compatibility gaps found in DeskDive source (important for "live")
 
-These are source-reading findings, not runtime failures observed on this machine; none has been fixed (research only).
+These are source-reading findings from the research snapshot. Status as of 2026-12-19: finding 1 is fixed in this fork (`src/models/wire/realtime.rs`); finding 5 is resolved by the launcher `LocalLiveTranscription` option; finding 3 is confirmed and handled by starting WLK with `--session-idle-timeout 0` (launcher-managed auto-start is planned in `opencode/plans/local-live-transcription-ui.md`). Findings 2, 4, and 6 remain as noted; see §9 for details.
 
 1. **Realtime speech sends `response.create` on server VAD stop.**
    - `src/models/exchange/interactive.rs:1129-1136`: on `Event::SpeechStopped`, if `audio_pending`, DeskDive dispatches `Outbound::Respond` and sets `awaiting_turn = true`.
    - `src/models/wire/realtime.rs:173-181` only remaps `Outbound::Commit` to `input_audio_buffer.commit` when in transcription mode; `Outbound::Respond` falls through to `encode(other, true)` at `:260-295`, which appends `{"type":"response.create"}`.
    - WLK's OpenAI Realtime transcription session explicitly rejects any event other than append/commit/clear/session.update (`unsupported_event`); it returns an `error` event. DeskDive's `receive_live` treats any `error` event as fatal (`src/models/brain/transport.rs:417-434`). Result: first VAD utterance stop would likely kill the speech stream.
    - Same `response.create` issue could affect Speaches/OpenAI transcription sessions; upstream only has a mock test that never sends `speech_stopped` (`tests/realtime_suite.rs:715-769`).
-   - Likely minimal fix (not implemented): in `OpenAiRealtime::encode`, when `self.transcription.is_some()`, make `Outbound::Respond` emit no frames (and re-check `SpeechStopped` handling / commit timing), then test against WLK (and against the official OpenAI transcription session behavior if desired).
+   - Implemented in this fork (2026-12-19): in `OpenAiRealtime::encode`, when `self.transcription.is_some()`, `Outbound::Respond` emits no frames; covered by mock and real-WLK tests in `tests/realtime_suite.rs` (see §9).
 2. **Realtime speech commits only when the input audio stream ends.**
    - `src/models/exchange/interactive.rs:550-562`: with `AudioPolicy::Buffered` (used by `OpenAiRealtime`, `src/models/wire/realtime.rs:169-171`), `Outbound::Commit` is dispatched only when the PCM input stream ends. In a live mic session the stream stays open, so utterance boundaries rely on server VAD events + `conversation.item.input_audio_transcription.completed`. That matches WLK/Speaches transcription sessions only if the response.create bug is fixed; otherwise an utterance cannot complete cleanly.
 3. **Idle timeout/heartbeat mismatch risk with WLK.**
    - DeskDive sends a WebSocket protocol `Ping` every 20 s (`src/models/exchange/interactive.rs:339-343`, `:579` → `transport::ping` at `src/models/brain/transport.rs:401-406`).
-   - WLK closes a Realtime session after `--session-idle-timeout` seconds with no client *event* (default 60 s) with error `session_idle_timeout` and close 1001. A protocol Ping may not reset that timer. Check/raise/disable the option, or have DeskDive send an allowed no-op event, when testing.
+   - WLK closes a Realtime session after `--session-idle-timeout` seconds with no client *event* (default 60 s) with error `session_idle_timeout` and close 1001. Confirmed on 2026-12-19: a protocol Ping does not reset that timer (3 s timeout closed at 3.0 s despite pings; `--session-idle-timeout 0` stayed open). Handled by requiring `--session-idle-timeout 0` when starting WLK; the launcher-managed server plan will add it automatically.
 4. **vLLM Realtime dialect is not OpenAI GA shape.**
    - DeskDive requires `session.created`, `session.updated` (session payload `type = "transcription"`), and `conversation.item.input_audio_transcription.delta/completed` (`src/models/wire/realtime.rs:51-88`, `:139-166`, `:187-242`, `:309-385`).
    - vLLM documents `session.created` (no `session.updated`), `session.update` with top-level `model`, then `transcription.delta`/`transcription.done`. Not a drop-in match.
 5. **Launcher Local STT only models the HTTP path.**
-   - `LiveKind` has `LocalStt` and `LocalRealtime` (`opencode/launcher/src/config.rs:63-125`); `LocalStt` writes only the HTTP `openai-transcribe` desktop route (`:420-438`), and there is no launcher option for a speech-only realtime transcription endpoint (e.g. WLK `/v1/realtime`). Adding that would need a new source kind writing `routing.speech = "speech"` with an `openai-realtime` provider in `deskdive.toml` (not `deskdive-live.toml`), plus tests.
+   - Resolved in this fork (2026-12-19): added `LiveKind::LocalLiveTranscription` / `LiveSource::LocalLiveTranscription` ("Local live transcription (WebSocket)"), writing `[providers.speech] kind = "openai-realtime"` with `routing.speech = "speech"` and `routing.brain = "opencode_desktop"` into `deskdive.toml` (not `deskdive-live.toml`), plus tests.
 6. **Wake words need loopback.**
    - If wake-word gating is wanted, the local STT endpoint must be on `127.0.0.1`/`::1`/`localhost`; a WSL/LAN address will be rejected.
 
