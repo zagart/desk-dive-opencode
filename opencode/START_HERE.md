@@ -84,7 +84,7 @@ This helper produces the fork-patched `deskdive.exe` that the launcher prefers a
 
 In the same `opencode\launcher` folder, double-click **`launch.bat`** ([launcher/launch.bat](launcher/launch.bat)).
 
-- On the first run, `launch.bat` builds the launcher itself (this also takes a few minutes), opens the wizard window, and creates a Desktop shortcut named **DeskDive OpenCode** if one is missing. Later you can double-click that Desktop shortcut or `launch.bat` again.
+- The first run of `launch.bat` builds the launcher itself (this also takes a few minutes); every run opens the wizard window and creates the Desktop shortcut **DeskDive OpenCode** if it is missing (a deleted shortcut is recreated). Later you can double-click that Desktop shortcut or `launch.bat` again.
 - It picks which DeskDive binary to use: the fork-built `target\release\deskdive.exe` from step 4 first, then `target\debug\deskdive.exe`, then an already-installed DeskDive at `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe`. Running step 4 first ensures you get the fork-patched binary.
 - If your system drive is short on space during builds, see the disk-space tip in [README.md](README.md#launcher) (advanced readers; not needed for a normal install).
 
