@@ -29,6 +29,9 @@ pub struct SaveOptions {
     /// Local WLK server settings persisted to launcher state when local live
     /// transcription is selected.
     pub local_server: Option<LocalServerSettings>,
+    /// Named microphone passed to DeskDive launches via
+    /// `DESKDIVE_INPUT_DEVICE`; `None` means System default (env removed).
+    pub input_device: Option<String>,
 }
 
 /// How the launcher should treat the local WhisperLiveKit server for a launch target.
@@ -156,6 +159,31 @@ pub trait SaveRuntime {
         target: LaunchTarget,
         config_path: &Path,
     ) -> Result<MonitoredLaunch, String>;
+
+    /// Launch with the selected input device (`None` = System default).
+    ///
+    /// Runtimes that do not care about the microphone can keep implementing
+    /// `launch`/`launch_monitored`; the production runtime overrides these to
+    /// apply `DESKDIVE_INPUT_DEVICE`.
+    fn launch_with_input_device(
+        &mut self,
+        binary: &Path,
+        target: LaunchTarget,
+        config_path: &Path,
+        _input_device: Option<&str>,
+    ) -> Result<LaunchReport, String> {
+        self.launch(binary, target, config_path)
+    }
+
+    fn launch_monitored_with_input_device(
+        &mut self,
+        binary: &Path,
+        target: LaunchTarget,
+        config_path: &Path,
+        _input_device: Option<&str>,
+    ) -> Result<MonitoredLaunch, String> {
+        self.launch_monitored(binary, target, config_path)
+    }
 }
 
 /// Production runtime using the deskdive CLI and an injected server controller.
@@ -194,6 +222,36 @@ impl SaveRuntime for DeskDiveRuntime {
         config_path: &Path,
     ) -> Result<MonitoredLaunch, String> {
         let spawned = deskdive::spawn_interactive(binary, target, config_path)?;
+        let report = spawned.report().clone();
+        Ok(MonitoredLaunch {
+            report,
+            child: Box::new(spawned),
+        })
+    }
+
+    fn launch_with_input_device(
+        &mut self,
+        binary: &Path,
+        target: LaunchTarget,
+        config_path: &Path,
+        input_device: Option<&str>,
+    ) -> Result<LaunchReport, String> {
+        deskdive::launch_with_input_device(binary, target, config_path, input_device)
+    }
+
+    fn launch_monitored_with_input_device(
+        &mut self,
+        binary: &Path,
+        target: LaunchTarget,
+        config_path: &Path,
+        input_device: Option<&str>,
+    ) -> Result<MonitoredLaunch, String> {
+        let spawned = deskdive::spawn_interactive_with_input_device(
+            binary,
+            target,
+            config_path,
+            input_device,
+        )?;
         let report = spawned.report().clone();
         Ok(MonitoredLaunch {
             report,
@@ -317,11 +375,13 @@ pub fn save_and_maybe_launch(
     let saved_local_server = local_server::load_local_server_settings(&paths.state_file)
         .ok()
         .flatten();
+    let saved_input_device = config::load_saved_launcher_state(&paths.state_file).input_device;
     let options = SaveOptions {
         local_server: saved_local_server.or_else(|| {
             matches!(plan.live, LiveSource::LocalLiveTranscription { .. })
                 .then(LocalServerSettings::default)
         }),
+        input_device: saved_input_device,
     };
     let server: Arc<dyn ServerControl> = Arc::new(DirectServerControl::new());
     let mut runtime = DeskDiveRuntime::new(server);
@@ -403,12 +463,13 @@ pub fn save_and_maybe_launch_with(
         required(name)?;
     }
 
-    let state_toml = config::state_toml_with_local_server(
+    let state_toml = config::state_toml_with_settings(
         &plan.desktop,
         &plan.live,
         paths,
         live_expected,
         options.local_server.as_ref(),
+        options.input_device.as_deref(),
     )?;
 
     let mut stored_credentials = Vec::new();
@@ -455,7 +516,12 @@ pub fn save_and_maybe_launch_with(
                 } else {
                     &paths.desktop_config
                 };
-                Some(runtime.launch(binary, plan.launch_target, config_path))
+                Some(runtime.launch_with_input_device(
+                    binary,
+                    plan.launch_target,
+                    config_path,
+                    options.input_device.as_deref(),
+                ))
             };
             (
                 ServerReport {
@@ -571,7 +637,12 @@ fn run_server_launch(
 
     match plan.launch_target {
         LaunchTarget::DaemonStart => {
-            let launch = runtime.launch(binary, plan.launch_target, config_path);
+            let launch = runtime.launch_with_input_device(
+                binary,
+                plan.launch_target,
+                config_path,
+                options.input_device.as_deref(),
+            );
             let lifecycle = if state.is_managed() {
                 if launch.is_ok() {
                     match server_control.detach_managed() {
@@ -594,7 +665,12 @@ fn run_server_launch(
             )
         }
         target if target.interactive() => {
-            match runtime.launch_monitored(binary, target, config_path) {
+            match runtime.launch_monitored_with_input_device(
+                binary,
+                target,
+                config_path,
+                options.input_device.as_deref(),
+            ) {
                 Ok(monitored) => {
                     let MonitoredLaunch { report, child } = monitored;
                     let lifecycle = if state.is_managed() {
@@ -647,7 +723,12 @@ fn run_server_launch(
             }
         }
         _ => {
-            let launch = runtime.launch(binary, plan.launch_target, config_path);
+            let launch = runtime.launch_with_input_device(
+                binary,
+                plan.launch_target,
+                config_path,
+                options.input_device.as_deref(),
+            );
             let lifecycle = if state.is_managed() {
                 ServerLifecycle::StopWhenLauncherCloses
             } else {
@@ -877,6 +958,36 @@ mod tests {
                 None => Err("no fake monitored launch configured".into()),
             }
         }
+
+        fn launch_with_input_device(
+            &mut self,
+            binary: &Path,
+            target: LaunchTarget,
+            config_path: &Path,
+            input_device: Option<&str>,
+        ) -> Result<LaunchReport, String> {
+            self.events.push(format!(
+                "device:{}:{}",
+                target.key(),
+                input_device.unwrap_or("system_default")
+            ));
+            self.launch(binary, target, config_path)
+        }
+
+        fn launch_monitored_with_input_device(
+            &mut self,
+            binary: &Path,
+            target: LaunchTarget,
+            config_path: &Path,
+            input_device: Option<&str>,
+        ) -> Result<MonitoredLaunch, String> {
+            self.events.push(format!(
+                "device:{}:{}",
+                target.key(),
+                input_device.unwrap_or("system_default")
+            ));
+            self.launch_monitored(binary, target, config_path)
+        }
     }
 
     fn healthy_report() -> HealthReport {
@@ -976,6 +1087,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings.clone()),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1028,6 +1140,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1081,6 +1194,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1156,6 +1270,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings.clone()),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1220,6 +1335,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1278,6 +1394,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1321,6 +1438,7 @@ mod tests {
         };
         let options = SaveOptions {
             local_server: Some(settings),
+            input_device: None,
         };
 
         let report = save_and_maybe_launch_with(
@@ -1367,7 +1485,10 @@ mod tests {
                 value: "test-key".into(),
             }],
         );
-        let options = SaveOptions { local_server: None };
+        let options = SaveOptions {
+            local_server: None,
+            input_device: None,
+        };
 
         let report =
             save_and_maybe_launch_with(&binary, &paths, &plan, &options, &mut runtime).unwrap();
@@ -1387,5 +1508,198 @@ mod tests {
             local_server::load_local_server_settings(&paths.state_file).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn save_only_persists_named_input_device_without_launching() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_binary(dir.path());
+        let paths = ConfigPaths::for_home(dir.path());
+        let settings = local_server_settings();
+        let events = FakeEvents::default();
+        let log_path = dir.path().join("logs").join("wlk.log");
+        let server = FakeServer::new(events.clone(), ensure_ok(managed_state(123, &log_path)))
+            .with_log_path(log_path);
+        let mut runtime = FakeRuntime {
+            events: events.clone(),
+            server,
+            launch_result: Ok(launch_report(Some(99), None)),
+            monitored_result: None,
+        };
+        let options = SaveOptions {
+            local_server: Some(settings),
+            input_device: Some("USB Headset".into()),
+        };
+
+        let report = save_and_maybe_launch_with(
+            &binary,
+            &paths,
+            &local_live_plan(LaunchTarget::SaveOnly),
+            &options,
+            &mut runtime,
+        )
+        .unwrap();
+
+        assert!(report.launch.is_none());
+        assert_eq!(report.server.outcome, ServerOutcome::NotStarted);
+        let saved = config::load_saved_launcher_state(&paths.state_file);
+        assert_eq!(saved.input_device.as_deref(), Some("USB Headset"));
+        let source = std::fs::read_to_string(&paths.state_file).unwrap();
+        assert!(source.contains("[audio]"));
+        assert!(source.contains("input_device = \"USB Headset\""));
+        assert!(!source.contains("api_key ="));
+        let events = events.snapshot();
+        assert!(!events.iter().any(|event| {
+            event.starts_with("launch")
+                || event.starts_with("monitored")
+                || event.starts_with("device:")
+                || event.starts_with("ensure")
+                || event == "stop"
+                || event == "detach"
+        }));
+    }
+
+    #[test]
+    fn named_input_device_reaches_launch_runtime_and_system_default_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_binary(dir.path());
+        let paths = ConfigPaths::for_home(dir.path());
+        let events = FakeEvents::default();
+        let log_path = dir.path().join("logs").join("wlk.log");
+        let server =
+            FakeServer::new(events.clone(), ensure_ok(external_state())).with_log_path(log_path);
+        let mut runtime = FakeRuntime {
+            events: events.clone(),
+            server,
+            launch_result: Ok(launch_report(Some(77), None)),
+            monitored_result: None,
+        };
+        let plan = plan(
+            LiveSource::None,
+            LaunchTarget::ConsoleUi,
+            vec![CredentialInput {
+                name: "opencode_api_key".into(),
+                value: "test-key".into(),
+            }],
+        );
+        let options = SaveOptions {
+            local_server: None,
+            input_device: Some("USB Headset".into()),
+        };
+
+        let report =
+            save_and_maybe_launch_with(&binary, &paths, &plan, &options, &mut runtime).unwrap();
+        assert!(matches!(report.launch, Some(Ok(_))));
+        let snapshot = events.snapshot();
+        let device_index = snapshot
+            .iter()
+            .position(|event| event == "device:console_ui:USB Headset")
+            .unwrap();
+        let launch_index = snapshot
+            .iter()
+            .position(|event| event == "launch:console_ui")
+            .unwrap();
+        assert!(device_index < launch_index);
+        assert_eq!(
+            config::load_saved_launcher_state(&paths.state_file)
+                .input_device
+                .as_deref(),
+            Some("USB Headset")
+        );
+
+        let default_options = SaveOptions {
+            local_server: None,
+            input_device: None,
+        };
+        let report =
+            save_and_maybe_launch_with(&binary, &paths, &plan, &default_options, &mut runtime)
+                .unwrap();
+        assert!(matches!(report.launch, Some(Ok(_))));
+        let snapshot = events.snapshot();
+        assert!(
+            snapshot.contains(&"device:console_ui:system_default".to_owned()),
+            "expected system default propagation: {snapshot:?}"
+        );
+        assert_eq!(
+            config::load_saved_launcher_state(&paths.state_file).input_device,
+            None
+        );
+    }
+
+    #[test]
+    fn input_device_propagates_to_monitored_and_daemon_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_binary(dir.path());
+        let paths = ConfigPaths::for_home(dir.path());
+        let settings = local_server_settings();
+        let events = FakeEvents::default();
+        let log_path = dir.path().join("logs").join("wlk.log");
+        let server = FakeServer::new(events.clone(), ensure_ok(managed_state(4242, &log_path)))
+            .with_log_path(log_path.clone());
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut runtime = FakeRuntime {
+            events: events.clone(),
+            server,
+            launch_result: Ok(launch_report(Some(99), None)),
+            monitored_result: Some(Ok((launch_report(Some(777), None), release_rx))),
+        };
+        let options = SaveOptions {
+            local_server: Some(settings),
+            input_device: Some("USB Headset".into()),
+        };
+
+        let report = save_and_maybe_launch_with(
+            &binary,
+            &paths,
+            &local_live_plan(LaunchTarget::ConsoleUi),
+            &options,
+            &mut runtime,
+        )
+        .unwrap();
+        assert!(matches!(report.launch, Some(Ok(_))));
+        let snapshot = events.snapshot();
+        let device_index = snapshot
+            .iter()
+            .position(|event| event == "device:console_ui:USB Headset")
+            .unwrap();
+        let monitored_index = snapshot
+            .iter()
+            .position(|event| event == "monitored:console_ui")
+            .unwrap();
+        assert!(device_index < monitored_index);
+        release_tx.send(()).unwrap();
+
+        let daemon_events = FakeEvents::default();
+        let server = FakeServer::new(
+            daemon_events.clone(),
+            ensure_ok(managed_state(555, &log_path)),
+        )
+        .with_log_path(log_path);
+        let mut runtime = FakeRuntime {
+            events: daemon_events.clone(),
+            server,
+            launch_result: Ok(launch_report(None, Some("daemon ready"))),
+            monitored_result: None,
+        };
+        let report = save_and_maybe_launch_with(
+            &binary,
+            &paths,
+            &local_live_plan(LaunchTarget::DaemonStart),
+            &options,
+            &mut runtime,
+        )
+        .unwrap();
+        assert!(matches!(report.launch, Some(Ok(_))));
+        let snapshot = daemon_events.snapshot();
+        let device_index = snapshot
+            .iter()
+            .position(|event| event == "device:daemon_start:USB Headset")
+            .unwrap();
+        let launch_index = snapshot
+            .iter()
+            .position(|event| event == "launch:daemon_start")
+            .unwrap();
+        let detach_index = snapshot.iter().position(|event| event == "detach").unwrap();
+        assert!(device_index < launch_index && launch_index < detach_index);
     }
 }

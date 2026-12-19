@@ -2,12 +2,13 @@
 
 This branch (`opencode`) is an additive fork of [`lymvista/DeskDive`](https://github.com/lymvista/DeskDive) that adds a small standalone onboarding launcher for OpenCode users:
 
-- **`opencode/launcher/`**: a Rust + egui/eframe desktop wizard that validates an OpenCode API key, chooses an OpenCode desktop model and an explicit live-talk source/model, then saves DeskDive config + credentials through the DeskDive CLI and launches DeskDive.
+- **`opencode/launcher/`**: a Rust + egui/eframe desktop wizard that validates an OpenCode API key, chooses an OpenCode desktop model and an explicit live-talk source/model, selects and test-monitors a microphone, then saves DeskDive config + credentials through the DeskDive CLI and launches DeskDive.
 - **Isolated upstream patches**:
   - `src/models/brain/transport.rs`: requests to `https://opencode.ai/inference/...` and `/zen/...` send `x-opencode-session: deskdive-<uuid>` and `User-Agent: deskdive-opencode/<version>`, which OpenCode Go requires for routing/prompt caching. Unit test: `opencode_inference_endpoints_send_a_session_id_and_client_user_agent`.
   - `src/models/wire/realtime.rs`: OpenAI Realtime transcription sessions no longer emit `response.create` when server VAD stops speech. Peers such as WhisperLiveKit reject that event as `unsupported_event` and DeskDive treats the resulting error as fatal. Tests in `tests/realtime_suite.rs`: `standalone_realtime_speech_streams_server_vad_without_creating_a_model_response` (mock peer) and the ignored `real_whisperlivekit_speech_streams_partials_and_final` (real WhisperLiveKit).
+  - `src/audio/native.rs` (committed as `cc3f079`): optional `DESKDIVE_INPUT_DEVICE` environment variable selects an input device by trimmed, exact, case-insensitive name; unset/blank uses the system default; a missing named device returns `Configured input device not found: <name>. Available input devices: ...`. Unit tests cover trimmed/case-insensitive/Unicode matching, missing names, and Xrun/device-loss error handling.
 
-Everything else stays under `opencode/`; upstream root files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, and `tests/realtime_suite.rs`.
+Everything else stays under `opencode/`; upstream root files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, `src/audio/native.rs`, and `tests/realtime_suite.rs`.
 
 ## Branch model and upstream sync
 
@@ -34,6 +35,7 @@ The launcher is its own Cargo project (`[workspace]` in `opencode/launcher/Cargo
 - Rust **1.95+** (eframe/egui 0.38.1 requires it; verified with Rust 1.97.1)
 - Windows, Linux, or macOS desktop with a windowing environment
 - A built DeskDive binary that supports the v1 config format (`deskdive` from this fork or upstream v0.4+)
+- The launcher uses `cpal = "0.18.2"` (same version as DeskDive) for microphone selection and the live level test. On Windows/macOS it needs no extra audio packages; on Linux it uses cpal's ALSA host, so ALSA development headers (`alsa.pc`) are needed to build.
 
 ```sh
 cd opencode/launcher
@@ -80,7 +82,8 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
    - **Local compatible realtime** — required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1/realtime`), optional API key.
    - **Local compatible STT** — required model + http/https endpoint (hint `http://127.0.0.1:8080/v1`, `whisper-1` style), optional API key. Voice input feeds the OpenCode desktop model; there are no spoken replies upstream.
    - **Local live transcription (WebSocket)** — speech-only OpenAI Realtime-compatible transcription server (for example WhisperLiveKit). Required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1`), optional API key. Streaming partials feed the OpenCode desktop model through the desktop speech route; there are no spoken replies upstream. The **Local WhisperLiveKit server** panel below it can auto-detect, test, start, and stop a WLK process for that endpoint; see "Local live transcription with WhisperLiveKit".
-3. **Review, save and launch** — shows the exact selection, endpoints, config/state paths, credential names (never values), and launch target:
+   - **Microphone** — shown whenever a live source other than **None** is selected (including Local STT and Local live transcription). Pick **System default** (shows the resolved default input device name when available) or a named input device (with **Refresh**), optionally **Start test** / **Stop test** for a live RMS/peak dBFS level meter and status, and see device/stream errors inline. A named choice is persisted as `[audio] input_device` in launcher state (no secrets) and passed to DeskDive launches via `DESKDIVE_INPUT_DEVICE`; see "Microphone selection and live input-level test".
+3. **Review, save and launch** — shows the exact selection, endpoints, config/state paths, credential names (never values), input device, and launch target:
    - Open DeskDive console (`ui`) with the desktop config
    - Start agent session (`run`) with the desktop config (uses local STT if selected)
    - Start live talk session (`run`) with the live config (enabled only for Gemini Live, OpenAI Realtime, local compatible realtime)
@@ -95,7 +98,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
   - `[providers.opencode_desktop]` `kind = "openai-compat"`, endpoint `https://opencode.ai/inference/go/openai/v1` for `opencode-go` models or `https://opencode.ai/inference/openai/v1` for `opencode` Console models, explicit model, `credential_name = "opencode_api_key"`, `api_key_env = "OPENCODE_API_KEY"`.
   - `[routing]` `brain = "opencode_desktop"`, `decide = "local"`, `motor = "direct"`, `verify = "os"`, and `speech = "disabled"`, `speech = "speech"` for local STT (`[providers.speech]` `kind = "openai-transcribe"` with explicit model/endpoint and optional `credential_name = "speech_api_key"`), or `speech = "speech"` for local live transcription (`[providers.speech]` `kind = "openai-realtime"` with ws/wss endpoint, explicit model, and optional `credential_name = "speech_api_key"`).
 - `~/.config/deskdive/deskdive-live.toml` — separate realtime config for Gemini Live / OpenAI Realtime / local compatible realtime (`[providers.live]`, `routing.speech = "passthrough"`, `routing.brain = "live"`). For OpenCode live it saves the intended `kind = "openai-live"`, endpoint `https://opencode.ai/inference/openai/v1`, model, and `credential_name = "opencode_api_key"`; see limitations below.
-- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (saved desktop selection, live source/model/endpoint, endpoints, paths, launch-supported flag, and optional `[local_server]` WLK settings); **no secrets**. Saved selections are restored when the launcher starts (API keys are not stored). Managed WLK logs go to `~/.config/deskdive-opencode/logs/wlk.log`.
+- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (saved desktop selection, live source/model/endpoint, endpoints, paths, launch-supported flag, optional `[local_server]` WLK settings, and optional `[audio] input_device = "<name>"`); **no secrets**. Saved selections and a named microphone are restored when the launcher starts (API keys are not stored). With System default selected the `[audio]` table is omitted. Managed WLK logs go to `~/.config/deskdive-opencode/logs/wlk.log`.
 - Credentials (via DeskDive CLI, stored in DeskDive's owner-only `~/.config/deskdive/env`):
   - `opencode_api_key`
   - `gemini_api_key`
@@ -125,6 +128,55 @@ Pricing/billing notes:
 - OpenCode **Console** (`opencode`) models use `https://opencode.ai/inference/openai/v1` and bill the **Console balance**. The same session header/User-Agent is sent there by the patch; verified responses still report `billing_source = "balance"` (session header only adds routing/caching affinity).
 - OpenCode-hosted **realtime, transcription, speech/TTS, image, video, and embedding** models are billed from **Console balance**, not the Go allowance. OpenCode live is expected to be expensive compared with external/local voice; local STT is the simplest supported voice-input path today.
 - Desktop picker restricts to chat models with image input and `chat-completions` support (native protocol or `recommended_api`). Console's translation of other APIs (`messages`, `responses`, `generate-content`) is not enabled for the desktop model in this MVP.
+
+### Microphone selection and live input-level test
+
+The launcher's Step 2 **Microphone** section appears whenever a live source other than **None** is selected. It lets you choose the input device used by DeskDive and verify that voice input is actually reaching the microphone.
+
+#### Selector and persisted device
+
+- The first entry is **System default**; when the OS default input device resolves, it is shown as `System default — <resolved device name>`.
+- Remaining entries are cpal input devices using the exact trimmed `Device::description().name()` string — the same name-based identifier DeskDive matches for `DESKDIVE_INPUT_DEVICE`. Duplicate names (case-insensitive, trimmed) are collapsed to one entry.
+- **Refresh** re-enumerates devices in a background thread; an inline warning flags a saved/selected named device that is no longer in the list.
+- Only a named device is persisted, as the additive table in `~/.config/deskdive-opencode/onboarding.toml`:
+
+  ```toml
+  [audio]
+  input_device = "USB Headset"
+  ```
+
+  The table is written by both **Save configuration** (Save only) and **Save & launch**, contains no secrets, and is parsed/restored on the next startup. **System default** is represented by no saved device (the `[audio]` table is omitted); legacy state without `[audio]` also means System default.
+- At launch time:
+  - named device → `DESKDIVE_INPUT_DEVICE=<name>` is set for interactive launches (`ui`, `run`, live talk) and `daemon start`;
+  - System default → `DESKDIVE_INPUT_DEVICE` is removed (`env_remove`), even if the parent environment had it set;
+  - **Save only** never launches and only persists the selection.
+
+  DeskDive trims and matches the value case-insensitively against device names. A missing device fails with `Configured input device not found: <name>. Available input devices: ...` (inline on launch).
+- **Daemon start:** the environment variable is passed to a newly started daemon. An already-running daemon keeps its previous input device until it is restarted (stop/restart the daemon, or restart via the launcher).
+
+#### Live input-level test
+
+- **Start test** opens the selected input stream on a background monitor worker (owned by the launcher, communicating over mpsc) so the UI stays responsive; **Stop test** toggles it off. The stream is also stopped when you change the device, leave Step 2 (including choosing None), or close the launcher.
+- Captured PCM buffers are mixed down to mono by averaging channels (no resampling). RMS is `20 * log10(max(rms, 1e-6))`, floored at `-120 dBFS`; peak is also converted to dBFS. All common cpal PCM sample formats are handled (`f32`, `f64`, `i8`, `i16`, `i24`, `i32`, `i64`, `u8`, `u16`, `u24`, `u32`, `u64`); DSD formats report an unsupported-format error inline. Transient xruns are ignored; other device/stream errors are shown inline.
+- The readout shows RMS and peak in dBFS, a visual bar mapping RMS from `-60..=0 dBFS`, and a status label using these thresholds:
+
+  | Status | Condition | Meaning |
+  | --- | --- | --- |
+  | **No signal** | peak < -60 dBFS | Muted input, wrong device, or no signal reaching the microphone. |
+  | **Quiet** | peak >= -60 dBFS and RMS < -35 dBFS (not clipping) | Signal is present but low; raise OS input level/gain or move closer. |
+  | **Good** | RMS >= -35 dBFS (not clipping) | Healthy speaking level at normal distance. |
+  | **Clipping** | peak >= -1 dBFS | Input is near full scale; lower OS input level/gain or move back. |
+
+  Thresholds are checked in the order No signal, Clipping, Good, else Quiet.
+- Speak normally while testing: RMS should rise into roughly `-35..-10 dBFS` with peaks below `-1 dBFS` and a `Good` status. The test is a quick sanity check, not a calibrated SPL meter.
+
+#### Troubleshooting
+
+- **No devices listed / "Could not enumerate input devices":** confirm the microphone or headset is connected and enabled in the OS, allow microphone access (Windows Settings → Privacy & security → Microphone; macOS Privacy & Security → Microphone), then press **Refresh**. On Linux, cpal uses the ALSA host by default; ensure ALSA (and any PulseAudio/PipeWire ALSA bridge) sees the device.
+- **Selected device not in the list / launch reports "Configured input device not found":** the named device was unplugged, disabled, or renamed. Choose an available device or **System default** and save again.
+- **Test fails to open/start the stream:** the error is shown inline (device busy, permission denied, disconnected, or unsupported sample format). Close other apps using the device exclusively, reconnect it, press **Refresh**, and retry.
+- **Status stays `No signal`:** check the hardware mute switch/button, the OS input level, and that the selected device is the one you are speaking into. If using **System default**, changing the OS default device requires **Refresh** to update the resolved name.
+- **Status `Quiet` / `Clipping`:** adjust the OS microphone level/gain or speaking distance (target `Good` without clipping).
 
 ### Local live transcription with WhisperLiveKit
 
@@ -195,7 +247,7 @@ wlk serve --backend faster-whisper --backend-policy localagreement --model base 
 
 ### Tests and verification
 
-Unit tests cover catalog parsing/filtering and recommendation order, TOML generation for every source, credential redaction, launcher state (no secrets), atomic writes/backups, and DeskDive CLI argument construction:
+Unit tests cover catalog parsing/filtering and recommendation order, TOML generation for every source, credential redaction, launcher state (no secrets, including `[audio] input_device` round-trip/absence), atomic writes/backups, DeskDive CLI argument construction, `DESKDIVE_INPUT_DEVICE` env application, microphone level/status math (mono mix, RMS/peak dBFS, thresholds, meter bar), device-name dedupe/matching, microphone UI state transitions, and fake-runtime input-device propagation. No test requires a real microphone.
 
 ```sh
 cd opencode/launcher
@@ -240,9 +292,9 @@ WLK_BIN=/path/to/wlk cargo test --test real_wlk_managed_lifecycle -- --ignored -
 
 ## Follow-ups
 
-- **Local live transcription UI plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — Blocks 1–5 (managed WLK lifecycle, settings persistence, local-server panel, save/launch orchestration, ignored real WLK lifecycle test + docs) are implemented; Block 6 (owner desktop click-through) remains.
+- **Local live transcription UI plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — Blocks 1–5 (managed WLK lifecycle, settings persistence, local-server panel, save/launch orchestration, ignored real WLK lifecycle test + docs) are implemented; Block 6 (owner desktop click-through) remains. The owner desktop click-through should also exercise the Step 2 **Microphone** selector, live level test, persisted named device, and real DeskDive `DESKDIVE_INPUT_DEVICE` launch.
 - Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps). Option B (WhisperLiveKit realtime transcription) is implemented and validated; see "Local live transcription with WhisperLiveKit" above.
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.
 - Optional: make transcription sessions resilient to a peer's application-level idle timeout (e.g. send an allowed no-op event on heartbeat) so WhisperLiveKit works without `--session-idle-timeout 0`.
-- Keep upstream changes additive and minimal; upstream files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, and `tests/realtime_suite.rs`.
+- Keep upstream changes additive and minimal; upstream files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, `src/audio/native.rs`, and `tests/realtime_suite.rs`.

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::audio_input::{self, DeviceCatalog, InputLevel, LevelStatus, Monitor, MonitorEvent};
 use crate::catalog::{self, Catalog};
 use crate::config::{
     self, ConfigPaths, DesktopSelection, GEMINI_LIVE_DEFAULT_ENDPOINT,
@@ -160,6 +161,126 @@ struct LocalServerPanel {
     log_refresh_pending: bool,
     next_status_refresh_at: Instant,
     next_log_refresh_at: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MicrophonePanel {
+    input_device: Option<String>,
+    devices: Vec<String>,
+    default_device: Option<String>,
+    devices_loaded: bool,
+    devices_requested: bool,
+    devices_refresh_in_flight: bool,
+    devices_error: Option<String>,
+    next_generation: u64,
+    active_generation: Option<u64>,
+    starting: bool,
+    resolved_test_device: Option<String>,
+    level: Option<InputLevel>,
+    test_error: Option<String>,
+}
+
+impl MicrophonePanel {
+    fn new(input_device: Option<String>) -> Self {
+        Self {
+            input_device,
+            ..Self::default()
+        }
+    }
+
+    fn is_testing(&self) -> bool {
+        self.active_generation.is_some()
+    }
+
+    fn begin_start(&mut self) -> u64 {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.active_generation = Some(generation);
+        self.starting = true;
+        self.resolved_test_device = None;
+        self.level = None;
+        self.test_error = None;
+        generation
+    }
+
+    fn cancel_test(&mut self) -> bool {
+        let was_active = self.active_generation.take().is_some();
+        self.starting = false;
+        self.resolved_test_device = None;
+        self.level = None;
+        self.test_error = None;
+        was_active
+    }
+
+    fn apply_monitor_event(&mut self, event: MonitorEvent) {
+        match event {
+            MonitorEvent::Started {
+                generation,
+                resolved_device,
+            } => {
+                if self.active_generation == Some(generation) {
+                    self.starting = false;
+                    self.resolved_test_device = Some(resolved_device);
+                }
+            }
+            MonitorEvent::Level { generation, level } => {
+                if self.active_generation == Some(generation) {
+                    self.level = Some(level);
+                }
+            }
+            MonitorEvent::Failed {
+                generation,
+                message,
+            } => {
+                if self.active_generation == Some(generation) {
+                    self.active_generation = None;
+                    self.starting = false;
+                    self.resolved_test_device = None;
+                    self.level = None;
+                    self.test_error = Some(message);
+                }
+            }
+            MonitorEvent::Stopped { generation } => {
+                if self.active_generation == Some(generation) {
+                    self.active_generation = None;
+                    self.starting = false;
+                    self.resolved_test_device = None;
+                    self.level = None;
+                }
+            }
+        }
+    }
+
+    fn apply_devices(&mut self, result: Result<DeviceCatalog, String>) {
+        self.devices_requested = true;
+        self.devices_refresh_in_flight = false;
+        match result {
+            Ok(catalog) => {
+                self.default_device = catalog.default_device;
+                self.devices = catalog.devices;
+                self.devices_loaded = true;
+                self.devices_error = None;
+            }
+            Err(error) => {
+                self.devices_error = Some(error);
+            }
+        }
+    }
+
+    fn selected_label(&self) -> String {
+        match &self.input_device {
+            Some(name) => name.clone(),
+            None => audio_input::system_default_label(self.default_device.as_deref()),
+        }
+    }
+
+    fn selected_device_missing(&self) -> Option<&str> {
+        let selected = self.input_device.as_deref()?;
+        if !self.devices_loaded || self.devices_error.is_some() {
+            return None;
+        }
+        (!audio_input::input_device_available(selected, &self.devices)).then_some(selected)
+    }
 }
 
 enum ServerMessage {
@@ -429,6 +550,10 @@ pub struct App {
     server_cmd_tx: Sender<ServerCommand>,
     server_worker: Option<std::thread::JoinHandle<()>>,
     server_cancel: Arc<AtomicBool>,
+    microphone: MicrophonePanel,
+    audio_monitor: Monitor,
+    audio_devices_tx: Sender<Result<DeviceCatalog, String>>,
+    audio_devices_rx: Receiver<Result<DeviceCatalog, String>>,
 }
 
 impl Default for App {
@@ -442,6 +567,8 @@ impl App {
         let (validation_tx, validation_rx) = mpsc::channel();
         let (save_tx, save_rx) = mpsc::channel();
         let (server_tx, server_rx) = mpsc::channel();
+        let (audio_devices_tx, audio_devices_rx) = mpsc::channel();
+        let audio_monitor = Monitor::new();
         let auth_available = paths::opencode_auth_path()
             .map(|path| path.is_file())
             .unwrap_or(false);
@@ -476,6 +603,7 @@ impl App {
             &saved_launcher_state,
             local_server_endpoint.as_deref(),
         );
+        let saved_input_device = saved_launcher_state.input_device.clone();
         let saved_desktop = saved_launcher_state.desktop;
         let saved_opencode_live_model =
             if saved_launcher_state.live_kind == Some(LiveKind::OpenCodeLive) {
@@ -537,6 +665,10 @@ impl App {
             server_cmd_tx,
             server_worker: Some(server_worker),
             server_cancel,
+            microphone: MicrophonePanel::new(saved_input_device),
+            audio_monitor,
+            audio_devices_tx,
+            audio_devices_rx,
         }
     }
 
@@ -595,6 +727,12 @@ impl App {
         }
         while let Ok(message) = self.server_rx.try_recv() {
             self.local_server.apply_message(message);
+        }
+        while let Ok(result) = self.audio_devices_rx.try_recv() {
+            self.microphone.apply_devices(result);
+        }
+        while let Ok(event) = self.audio_monitor.try_recv() {
+            self.microphone.apply_monitor_event(event);
         }
     }
 
@@ -941,7 +1079,10 @@ impl App {
             credentials,
             launch_target,
         };
-        let options = SaveOptions { local_server };
+        let options = SaveOptions {
+            local_server,
+            input_device: self.microphone.input_device.clone(),
+        };
         let runtime_server: Arc<dyn ServerControl> = Arc::new(AppServerControl {
             tx: self.server_cmd_tx.clone(),
             ctx: ctx.clone(),
@@ -1158,7 +1299,8 @@ impl App {
             ui.add_space(4.0);
             for kind in LiveKind::ALL {
                 let selected = self.live_kind == Some(kind);
-                if ui.radio(selected, kind.label()).clicked() {
+                if ui.radio(selected, kind.label()).clicked() && self.live_kind != Some(kind) {
+                    self.stop_microphone_test(ctx);
                     self.live_kind = Some(kind);
                 }
                 let selected = self.live_kind == Some(kind);
@@ -1183,6 +1325,11 @@ impl App {
             for error in errors {
                 wrapped_label(ui, &format!("• {error}"), Some(color), false);
             }
+        }
+
+        if microphone_section_visible(self.live_kind) {
+            ui.add_space(12.0);
+            self.render_microphone_panel(ui, ctx);
         }
 
         ui.add_space(12.0);
@@ -1391,6 +1538,196 @@ impl App {
                 self.render_local_server_panel(ui, ctx);
             }
         }
+    }
+
+    fn render_microphone_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut new_selection = self.microphone.input_device.clone();
+        let mut refresh_requested = false;
+        let mut toggle_test = false;
+
+        let panel = &self.microphone;
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Microphone").strong());
+            wrapped_label(
+                ui,
+                "Records voice input for the selected live source. System default follows the OS default input device; a named device is passed to DeskDive launches as DESKDIVE_INPUT_DEVICE. The choice is saved to launcher state when you save.",
+                None,
+                false,
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Input device:");
+                egui::ComboBox::from_id_salt("microphone_input_device")
+                    .selected_text(panel.selected_label())
+                    .width(320.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut new_selection,
+                            None,
+                            audio_input::system_default_label(panel.default_device.as_deref()),
+                        );
+                        for name in &panel.devices {
+                            ui.selectable_value(&mut new_selection, Some(name.clone()), name);
+                        }
+                    });
+                let refresh_label = if panel.devices_refresh_in_flight {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                };
+                if ui
+                    .add_enabled(
+                        !panel.devices_refresh_in_flight,
+                        egui::Button::new(refresh_label),
+                    )
+                    .clicked()
+                {
+                    refresh_requested = true;
+                }
+                if panel.devices_refresh_in_flight {
+                    ui.spinner();
+                    ui.label("Scanning input devices…");
+                }
+            });
+            if let Some(error) = &panel.devices_error {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(ui, error, Some(color), false);
+            }
+            if panel.devices_loaded
+                && panel.devices_error.is_none()
+                && panel.devices.is_empty()
+                && panel.default_device.is_none()
+            {
+                let color = ui.visuals().warn_fg_color;
+                wrapped_label(
+                    ui,
+                    "No input devices were detected. Connect or enable a microphone in the OS, then press Refresh.",
+                    Some(color),
+                    false,
+                );
+            }
+            if let Some(missing) = panel.selected_device_missing() {
+                let color = ui.visuals().warn_fg_color;
+                wrapped_label(
+                    ui,
+                    &format!(
+                        "Selected input device '{missing}' is not in the current list. Choose another device or System default; DeskDive will report an error if launched with a missing device."
+                    ),
+                    Some(color),
+                    false,
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let testing = panel.is_testing();
+                let button_label = if testing { "Stop test" } else { "Start test" };
+                if ui.button(button_label).clicked() {
+                    toggle_test = true;
+                }
+                if panel.starting {
+                    ui.spinner();
+                    ui.label("Opening microphone…");
+                } else if testing {
+                    if let Some(device) = &panel.resolved_test_device {
+                        ui.label(format!("Testing: {device}"));
+                    }
+                } else {
+                    let weak = ui.visuals().weak_text_color();
+                    ui.colored_label(weak, "Not testing");
+                }
+            });
+            if let Some(level) = panel.level {
+                let status = level.status();
+                let status_color = level_status_color(ui, status);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Status:");
+                    ui.colored_label(status_color, status.label());
+                    ui.label(format!("RMS {:.1} dBFS", level.rms_dbfs));
+                    ui.label(format!("Peak {:.1} dBFS", level.peak_dbfs));
+                });
+                let _ = ui.add(
+                    egui::ProgressBar::new(level.meter_fraction())
+                        .desired_width(320.0)
+                        .fill(status_color),
+                );
+            } else if panel.is_testing() && !panel.starting {
+                let weak = ui.visuals().weak_text_color();
+                ui.colored_label(weak, "Waiting for input audio…");
+            }
+            if let Some(error) = &panel.test_error {
+                let color = ui.visuals().error_fg_color;
+                wrapped_label(
+                    ui,
+                    &format!("Microphone test failed: {error}"),
+                    Some(color),
+                    false,
+                );
+            }
+            ui.add_space(4.0);
+            let weak = ui.visuals().weak_text_color();
+            wrapped_label(
+                ui,
+                "Levels: No signal (peak < -60 dBFS), Quiet (RMS < -35 dBFS), Good (RMS ≥ -35 dBFS), Clipping (peak ≥ -1 dBFS). The bar shows RMS from -60 to 0 dBFS. The test stream stops when you stop it, change the device, leave step 2, or close the launcher.",
+                Some(weak),
+                false,
+            );
+            wrapped_label(
+                ui,
+                "Daemon start passes the microphone only when starting a new daemon; an already-running daemon keeps its previous input device until restarted.",
+                Some(weak),
+                false,
+            );
+        });
+
+        if new_selection != self.microphone.input_device {
+            self.stop_microphone_test(ctx);
+            self.microphone.input_device = new_selection;
+        }
+        if refresh_requested {
+            self.request_microphone_devices(ctx);
+        }
+        if toggle_test {
+            if self.microphone.is_testing() {
+                self.stop_microphone_test(ctx);
+            } else {
+                self.start_microphone_test(ctx);
+            }
+        }
+    }
+
+    fn request_microphone_devices(&mut self, ctx: &egui::Context) {
+        if self.microphone.devices_refresh_in_flight {
+            return;
+        }
+        self.microphone.devices_requested = true;
+        self.microphone.devices_refresh_in_flight = true;
+        let tx = self.audio_devices_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = audio_input::enumerate_input_devices();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_microphone_test(&mut self, ctx: &egui::Context) {
+        let generation = self.microphone.begin_start();
+        let device = self.microphone.input_device.clone();
+        if let Err(error) = self.audio_monitor.start(generation, device) {
+            self.microphone.apply_monitor_event(MonitorEvent::Failed {
+                generation,
+                message: error,
+            });
+        }
+        ctx.request_repaint();
+    }
+
+    fn stop_microphone_test(&mut self, ctx: &egui::Context) {
+        if self.microphone.cancel_test() {
+            let _ = self.audio_monitor.stop();
+        }
+        ctx.request_repaint();
     }
 
     fn render_local_server_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1955,6 +2292,23 @@ impl App {
             } else if matches!(live, LiveSource::OpenCodeLive { .. }) {
                 ui.label("Credential: reuses opencode_api_key");
             }
+            if microphone_section_visible(self.live_kind) {
+                let device_line = match &self.microphone.input_device {
+                    Some(name) => {
+                        format!("Input device: {name} (DESKDIVE_INPUT_DEVICE={name})")
+                    }
+                    None => match &self.microphone.default_device {
+                        Some(default) => format!(
+                            "Input device: System default ({default}; DESKDIVE_INPUT_DEVICE removed)"
+                        ),
+                        None => {
+                            "Input device: System default (DESKDIVE_INPUT_DEVICE removed)"
+                                .to_owned()
+                        }
+                    },
+                };
+                ui.label(device_line);
+            }
         });
 
         ui.add_space(8.0);
@@ -2042,6 +2396,17 @@ impl App {
                 if target != LaunchTarget::SaveOnly {
                     ui.add_space(2.0);
                 }
+            }
+            if self.launch_target == LaunchTarget::DaemonStart
+                && microphone_section_visible(self.live_kind)
+            {
+                let color = ui.visuals().warn_fg_color;
+                wrapped_label(
+                    ui,
+                    "Daemon start passes the selected microphone only to a newly started daemon; an already-running daemon keeps its previous input device until restarted.",
+                    Some(color),
+                    false,
+                );
             }
         });
 
@@ -2155,6 +2520,17 @@ impl eframe::App for App {
         self.poll_workers();
         self.maybe_auto_validate(ctx);
         self.poll_local_server(ctx);
+        if !self.microphone.devices_requested {
+            self.request_microphone_devices(ctx);
+        }
+        let microphone_visible =
+            self.step == Step::Models && microphone_section_visible(self.live_kind);
+        if !microphone_visible && self.microphone.is_testing() {
+            self.stop_microphone_test(ctx);
+        }
+        if self.microphone.is_testing() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2648,6 +3024,7 @@ fn sync_manager_with_settings(
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.audio_monitor.shutdown();
         self.server_cancel.store(true, Ordering::Relaxed);
         let _ = self.server_cmd_tx.send(ServerCommand::Shutdown);
         if let Some(handle) = self.server_worker.take() {
@@ -2802,6 +3179,19 @@ fn server_status_color(ui: &egui::Ui, status: ServerStatus) -> egui::Color32 {
         ServerStatus::Starting => ui.visuals().warn_fg_color,
         ServerStatus::Running => success_color(ui),
         ServerStatus::Failed => ui.visuals().error_fg_color,
+    }
+}
+
+fn microphone_section_visible(live_kind: Option<LiveKind>) -> bool {
+    live_kind.is_some_and(|kind| kind != LiveKind::None)
+}
+
+fn level_status_color(ui: &egui::Ui, status: LevelStatus) -> egui::Color32 {
+    match status {
+        LevelStatus::NoSignal => ui.visuals().weak_text_color(),
+        LevelStatus::Quiet => ui.visuals().warn_fg_color,
+        LevelStatus::Good => success_color(ui),
+        LevelStatus::Clipping => ui.visuals().error_fg_color,
     }
 }
 
@@ -3641,5 +4031,121 @@ local_live_key = "sk-local-live-secret"
         let rendered = format!("{restored:?}");
         assert!(!rendered.contains("sk-"));
         assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn microphone_panel_tracks_start_level_and_ignores_stale_events() {
+        let mut panel = MicrophonePanel::new(Some("USB Headset".into()));
+        assert!(!panel.is_testing());
+        let generation = panel.begin_start();
+        assert!(panel.is_testing());
+        assert!(panel.starting);
+
+        let level = InputLevel {
+            rms_dbfs: -20.0,
+            peak_dbfs: -5.0,
+        };
+        panel.apply_monitor_event(MonitorEvent::Level {
+            generation: generation + 1,
+            level,
+        });
+        assert!(panel.level.is_none());
+        panel.apply_monitor_event(MonitorEvent::Started {
+            generation,
+            resolved_device: "USB Headset".into(),
+        });
+        assert!(!panel.starting);
+        assert_eq!(panel.resolved_test_device.as_deref(), Some("USB Headset"));
+        panel.apply_monitor_event(MonitorEvent::Level { generation, level });
+        assert_eq!(panel.level, Some(level));
+        assert_eq!(panel.level.unwrap().status(), LevelStatus::Good);
+
+        panel.apply_monitor_event(MonitorEvent::Failed {
+            generation: generation + 1,
+            message: "stale".into(),
+        });
+        assert!(panel.is_testing());
+        assert!(panel.test_error.is_none());
+
+        panel.apply_monitor_event(MonitorEvent::Failed {
+            generation,
+            message: "device lost".into(),
+        });
+        assert!(!panel.is_testing());
+        assert_eq!(panel.test_error.as_deref(), Some("device lost"));
+        assert!(panel.level.is_none());
+        assert!(panel.resolved_test_device.is_none());
+    }
+
+    #[test]
+    fn microphone_panel_cancel_clears_state_and_restart_uses_new_generation() {
+        let mut panel = MicrophonePanel::default();
+        let first = panel.begin_start();
+        panel.apply_monitor_event(MonitorEvent::Failed {
+            generation: first,
+            message: "boom".into(),
+        });
+        assert_eq!(panel.test_error.as_deref(), Some("boom"));
+
+        let second = panel.begin_start();
+        assert_ne!(first, second);
+        assert!(panel.test_error.is_none());
+        assert!(panel.cancel_test());
+        assert!(!panel.cancel_test());
+        panel.apply_monitor_event(MonitorEvent::Level {
+            generation: second,
+            level: InputLevel {
+                rms_dbfs: -10.0,
+                peak_dbfs: -2.0,
+            },
+        });
+        assert!(panel.level.is_none());
+        assert!(!panel.is_testing());
+    }
+
+    #[test]
+    fn microphone_panel_applies_device_catalog_and_flags_missing_selection() {
+        let mut panel = MicrophonePanel {
+            devices_refresh_in_flight: true,
+            ..MicrophonePanel::default()
+        };
+        panel.apply_devices(Ok(DeviceCatalog {
+            default_device: Some("USB Headset".into()),
+            devices: vec!["USB Headset".into(), "Microphone Array".into()],
+        }));
+        assert!(panel.devices_loaded);
+        assert!(!panel.devices_refresh_in_flight);
+        assert_eq!(panel.selected_label(), "System default — USB Headset");
+        assert!(panel.selected_device_missing().is_none());
+
+        panel.input_device = Some("USB Headset".into());
+        assert_eq!(panel.selected_label(), "USB Headset");
+        assert!(panel.selected_device_missing().is_none());
+
+        panel.input_device = Some("Gone Mic".into());
+        assert_eq!(panel.selected_device_missing(), Some("Gone Mic"));
+
+        panel.apply_devices(Err("enumeration failed".into()));
+        assert_eq!(panel.devices_error.as_deref(), Some("enumeration failed"));
+        assert_eq!(panel.selected_device_missing(), None);
+        assert_eq!(panel.devices.len(), 2);
+    }
+
+    #[test]
+    fn microphone_section_visibility_hides_only_unset_and_none() {
+        assert!(!microphone_section_visible(None));
+        assert!(!microphone_section_visible(Some(LiveKind::None)));
+        for kind in LiveKind::ALL {
+            if kind != LiveKind::None {
+                assert!(
+                    microphone_section_visible(Some(kind)),
+                    "expected microphone section for {kind:?}"
+                );
+            }
+        }
+        assert!(microphone_section_visible(Some(
+            LiveKind::LocalLiveTranscription
+        )));
+        assert!(microphone_section_visible(Some(LiveKind::LocalStt)));
     }
 }

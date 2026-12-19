@@ -10,6 +10,22 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+/// Environment variable understood by DeskDive to select a named input device.
+pub const INPUT_DEVICE_ENV: &str = "DESKDIVE_INPUT_DEVICE";
+
+/// Set `DESKDIVE_INPUT_DEVICE` for a named input device, or remove it so
+/// DeskDive uses the system default. Blank names are treated as System default.
+pub fn apply_input_device_env(command: &mut Command, input_device: Option<&str>) {
+    match input_device.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            command.env(INPUT_DEVICE_ENV, name);
+        }
+        None => {
+            command.env_remove(INPUT_DEVICE_ENV);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchTarget {
     SaveOnly,
@@ -286,6 +302,17 @@ pub fn spawn_interactive(
     target: LaunchTarget,
     config_path: &Path,
 ) -> Result<SpawnedInteractive, String> {
+    spawn_interactive_with_input_device(binary, target, config_path, None)
+}
+
+/// Spawn an interactive DeskDive target, passing a named microphone through
+/// `DESKDIVE_INPUT_DEVICE` or removing it for System default.
+pub fn spawn_interactive_with_input_device(
+    binary: &Path,
+    target: LaunchTarget,
+    config_path: &Path,
+    input_device: Option<&str>,
+) -> Result<SpawnedInteractive, String> {
     if target == LaunchTarget::SaveOnly {
         return Err("No launch target was selected.".into());
     }
@@ -305,6 +332,7 @@ pub fn spawn_interactive(
         .collect();
     let mut command = Command::new(binary);
     command.args(&args);
+    apply_input_device_env(&mut command, input_device);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -329,6 +357,17 @@ pub fn launch(
     target: LaunchTarget,
     config_path: &Path,
 ) -> Result<LaunchReport, String> {
+    launch_with_input_device(binary, target, config_path, None)
+}
+
+/// Launch an interactive or daemon DeskDive target, passing a named microphone
+/// through `DESKDIVE_INPUT_DEVICE` or removing it for System default.
+pub fn launch_with_input_device(
+    binary: &Path,
+    target: LaunchTarget,
+    config_path: &Path,
+    input_device: Option<&str>,
+) -> Result<LaunchReport, String> {
     if target == LaunchTarget::SaveOnly {
         return Err("No launch target was selected.".into());
     }
@@ -345,6 +384,7 @@ pub fn launch(
         .collect();
     let mut command = Command::new(binary);
     command.args(&args);
+    apply_input_device_env(&mut command, input_device);
     if target.interactive() {
         #[cfg(windows)]
         {
@@ -490,5 +530,35 @@ mod tests {
             path_bin
         );
         assert!(locate_binary_with(None, None, Some(OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn input_device_env_sets_named_device_and_removes_for_system_default() {
+        let mut named = Command::new("deskdive");
+        apply_input_device_env(&mut named, Some("  USB Headset  "));
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = named.get_envs().collect();
+        assert_eq!(
+            envs,
+            vec![(
+                OsStr::new(INPUT_DEVICE_ENV),
+                Some(OsStr::new("USB Headset"))
+            )]
+        );
+
+        let mut removed = Command::new("deskdive");
+        apply_input_device_env(&mut removed, None);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = removed.get_envs().collect();
+        assert_eq!(envs, vec![(OsStr::new(INPUT_DEVICE_ENV), None)]);
+
+        let mut blank = Command::new("deskdive");
+        apply_input_device_env(&mut blank, Some("   "));
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = blank.get_envs().collect();
+        assert_eq!(envs, vec![(OsStr::new(INPUT_DEVICE_ENV), None)]);
+
+        let mut overridden = Command::new("deskdive");
+        apply_input_device_env(&mut overridden, Some("USB Headset"));
+        apply_input_device_env(&mut overridden, None);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = overridden.get_envs().collect();
+        assert_eq!(envs, vec![(OsStr::new(INPUT_DEVICE_ENV), None)]);
     }
 }

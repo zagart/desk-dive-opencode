@@ -1,4 +1,5 @@
 pub mod app;
+pub mod audio_input;
 pub mod catalog;
 pub mod config;
 pub mod deskdive;

@@ -569,6 +569,11 @@ pub fn live_config_toml(live: &LiveSource) -> Result<Option<GeneratedLiveConfig>
 }
 
 #[derive(Serialize)]
+struct AudioToml<'a> {
+    input_device: &'a str,
+}
+
+#[derive(Serialize)]
 struct LauncherState<'a> {
     version: u32,
     desktop_provider: &'a str,
@@ -589,6 +594,25 @@ struct LauncherState<'a> {
     live_config: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_server: Option<LocalServerToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<AudioToml<'a>>,
+}
+
+fn normalize_input_device(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().any(char::is_control) {
+        return Err("Input device name must be a single line without control characters.".into());
+    }
+    if name.len() > 512 {
+        return Err("Input device name is too long (maximum 512 bytes).".into());
+    }
+    Ok(Some(name.to_owned()))
 }
 
 pub fn state_toml(
@@ -597,7 +621,7 @@ pub fn state_toml(
     paths: &ConfigPaths,
     live_config_written: bool,
 ) -> Result<String, String> {
-    state_toml_with_local_server(desktop, live, paths, live_config_written, None)
+    state_toml_with_settings(desktop, live, paths, live_config_written, None, None)
 }
 
 /// Generate launcher state, optionally including the additive `[local_server]` settings table.
@@ -608,12 +632,38 @@ pub fn state_toml_with_local_server(
     live_config_written: bool,
     local_server: Option<&LocalServerSettings>,
 ) -> Result<String, String> {
+    state_toml_with_settings(
+        desktop,
+        live,
+        paths,
+        live_config_written,
+        local_server,
+        None,
+    )
+}
+
+/// Generate launcher state, optionally including the additive `[local_server]`
+/// settings table and the additive `[audio] input_device` selection.
+///
+/// `input_device` is `None` for System default, which omits the `[audio]` table.
+pub fn state_toml_with_settings(
+    desktop: &DesktopSelection,
+    live: &LiveSource,
+    paths: &ConfigPaths,
+    live_config_written: bool,
+    local_server: Option<&LocalServerSettings>,
+    input_device: Option<&str>,
+) -> Result<String, String> {
     desktop.validate()?;
     live.validate()?;
     let billing = desktop.billing()?;
     let local_server = local_server
         .map(LocalServerToml::from_settings)
         .transpose()?;
+    let input_device = normalize_input_device(input_device)?;
+    let audio = input_device
+        .as_deref()
+        .map(|input_device| AudioToml { input_device });
     let state = LauncherState {
         version: 1,
         desktop_provider: &desktop.provider_id,
@@ -630,6 +680,7 @@ pub fn state_toml_with_local_server(
         desktop_config: paths.desktop_config.display().to_string(),
         live_config: paths.live_config.display().to_string(),
         local_server,
+        audio,
     };
     let body =
         toml::to_string(&state).map_err(|e| format!("Could not serialize launcher state: {e}"))?;
@@ -646,6 +697,7 @@ pub struct SavedLauncherState {
     pub live_kind: Option<LiveKind>,
     pub live_model: Option<String>,
     pub live_endpoint: Option<String>,
+    pub input_device: Option<String>,
 }
 
 /// Parse saved launcher selections from state TOML.
@@ -696,12 +748,19 @@ pub fn parse_saved_launcher_state(source: &str) -> SavedLauncherState {
             .and_then(|endpoint| validate_endpoint(&endpoint, &["http", "https"]).ok()),
         _ => None,
     };
+    let input_device = table
+        .get("audio")
+        .and_then(toml::Value::as_table)
+        .and_then(|audio| audio.get("input_device"))
+        .and_then(toml::Value::as_str)
+        .and_then(|raw| normalize_input_device(Some(raw)).ok().flatten());
 
     SavedLauncherState {
         desktop,
         live_kind,
         live_model,
         live_endpoint,
+        input_device,
     }
 }
 
@@ -1197,6 +1256,7 @@ mod tests {
         let legacy = state_toml(&desktop("opencode-go"), &live, &paths, false).unwrap();
         let value = parse(&legacy);
         assert!(value.get("local_server").is_none());
+        assert!(value.get("audio").is_none());
         assert_eq!(parse_local_server_state(&legacy).unwrap(), None);
 
         let explicit_none =
@@ -1273,6 +1333,7 @@ port = 8000
                 live_kind: Some(LiveKind::LocalLiveTranscription),
                 live_model: Some("whisper-1".into()),
                 live_endpoint: Some("ws://127.0.0.1:8000/v1".into()),
+                input_device: None,
             }
         );
 
@@ -1446,6 +1507,136 @@ port = 8000
         assert_eq!(
             saved.live_endpoint.as_deref(),
             Some("ws://127.0.0.1:8000/v1")
+        );
+    }
+
+    #[test]
+    fn state_toml_round_trips_audio_input_device_without_secrets() {
+        let paths = ConfigPaths::for_home(Path::new("C:/Users/example"));
+        let live = LiveSource::LocalStt {
+            model: "whisper-1".into(),
+            endpoint: "http://127.0.0.1:8080/v1".into(),
+            has_api_key: false,
+        };
+        let source = state_toml_with_settings(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            None,
+            Some("  USB Headset  "),
+        )
+        .unwrap();
+        assert!(source.starts_with(GENERATED_MARKER));
+        let value = parse(&source);
+        assert_eq!(value["audio"]["input_device"].as_str(), Some("USB Headset"));
+        assert!(!source.contains("api_key ="));
+        assert!(!source.contains("sk-"));
+        let saved = parse_saved_launcher_state(&source);
+        assert_eq!(saved.input_device.as_deref(), Some("USB Headset"));
+        assert_eq!(saved.live_kind, Some(LiveKind::LocalStt));
+
+        let default_source =
+            state_toml_with_settings(&desktop("opencode-go"), &live, &paths, false, None, None)
+                .unwrap();
+        let value = parse(&default_source);
+        assert!(value.get("audio").is_none());
+        assert_eq!(
+            parse_saved_launcher_state(&default_source).input_device,
+            None
+        );
+
+        let blank = state_toml_with_settings(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            None,
+            Some("   "),
+        )
+        .unwrap();
+        assert_eq!(blank, default_source);
+
+        let error = state_toml_with_settings(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            None,
+            Some("bad\nname"),
+        )
+        .unwrap_err();
+        assert!(error.contains("single line"));
+    }
+
+    #[test]
+    fn state_toml_combines_local_server_and_audio_tables() {
+        let paths = ConfigPaths::for_home(Path::new("C:/Users/example"));
+        let live = LiveSource::LocalLiveTranscription {
+            model: "whisper-1".into(),
+            endpoint: "ws://127.0.0.1:8000/v1".into(),
+            has_api_key: false,
+        };
+        let settings = LocalServerSettings::default();
+        let source = state_toml_with_settings(
+            &desktop("opencode-go"),
+            &live,
+            &paths,
+            false,
+            Some(&settings),
+            Some("USB Mic"),
+        )
+        .unwrap();
+        let value = parse(&source);
+        assert_eq!(value["local_server"]["port"].as_integer(), Some(8000));
+        assert_eq!(value["audio"]["input_device"].as_str(), Some("USB Mic"));
+        let saved = parse_saved_launcher_state(&source);
+        assert_eq!(saved.input_device.as_deref(), Some("USB Mic"));
+        assert_eq!(saved.live_kind, Some(LiveKind::LocalLiveTranscription));
+    }
+
+    #[test]
+    fn saved_state_parses_audio_input_device_and_drops_invalid_values() {
+        let named = parse_saved_launcher_state("[audio]\ninput_device = \"  USB Headset  \"\n");
+        assert_eq!(named.input_device.as_deref(), Some("USB Headset"));
+        assert_eq!(named.live_kind, None);
+
+        let absent =
+            parse_saved_launcher_state("version = 1\ndesktop_provider = \"opencode-go\"\n");
+        assert_eq!(absent.input_device, None);
+        assert_eq!(parse_saved_launcher_state("").input_device, None);
+        let legacy = parse_saved_launcher_state(
+            "version = 1\ndesktop_config = 'C:\\example\\deskdive.toml'\n",
+        );
+        assert_eq!(legacy.input_device, None);
+
+        let blank = parse_saved_launcher_state("[audio]\ninput_device = \"   \"\n");
+        assert_eq!(blank.input_device, None);
+        let wrong_type = parse_saved_launcher_state("[audio]\ninput_device = 42\n");
+        assert_eq!(wrong_type.input_device, None);
+        let top_level = parse_saved_launcher_state("input_device = \"USB Headset\"\n");
+        assert_eq!(top_level.input_device, None);
+        let control = parse_saved_launcher_state("[audio]\ninput_device = \"bad\\nname\"\n");
+        assert_eq!(control.input_device, None);
+        let unknown = parse_saved_launcher_state(
+            "[audio]\ninput_device = \"USB Headset\"\nsecret = \"sk-x\"\n",
+        );
+        assert_eq!(unknown.input_device.as_deref(), Some("USB Headset"));
+        assert!(!format!("{unknown:?}").contains("sk-x"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("onboarding.toml");
+        fs::write(
+            &path,
+            "[audio]\ninput_device = \"USB Headset\"\napi_key = \"sk-secret\"\n",
+        )
+        .unwrap();
+        let loaded = load_saved_launcher_state(&path);
+        assert_eq!(loaded.input_device.as_deref(), Some("USB Headset"));
+        assert!(!format!("{loaded:?}").contains("sk-"));
+        assert_eq!(
+            load_saved_launcher_state(&dir.path().join("missing.toml")).input_device,
+            None
         );
     }
 }

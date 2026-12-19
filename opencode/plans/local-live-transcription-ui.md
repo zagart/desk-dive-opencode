@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** Blocks 1–5, 7, 8 completed and verified on 2026-12-19; Blocks 9–10 (microphone selector + live input level) in progress; Block 6 (owner desktop click-through) pending.
+**Status:** Blocks 1–5 and 7–10 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -61,6 +61,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 7 — subagent — done — commit `feat(launcher): add optional WLK install bootstrap batch` — Verify green; skip/error paths tested, fresh network install path not exercised
 - Block 8 — subagent — done — commit `fix(launcher): restore saved live selections on startup` — Verify green
 - Block 9 — subagent — done — commit `feat(audio): honor DESKDIVE_INPUT_DEVICE input selection` — Verify `cargo test --locked --lib audio` and `cargo fmt --all -- --check` green
+- Block 10 — subagent — done — commit `feat(launcher): add microphone selector and live input level monitor` — Verify green (cpal 0.18.2 added)
 
 ## Shape reference
 
@@ -251,7 +252,7 @@ Update the review screen/save report to show the server plan/status and log loca
 
 #### Block 10: Launcher microphone selector and live input-level monitor (owner follow-up)
 
-**Status:** in_progress
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Add a **Microphone** section to launcher Step 2 (visible whenever a live source other than None is selected, including Local live transcription and Local STT): an input-device selector with a first **System default** entry (showing the resolved default device name when available) plus enumerated cpal input devices and a **Refresh** action; persist a named device selection in launcher state (additive `[audio] input_device = "..."`, no secrets, restored at startup); and a live input-level test (Start/Stop test button) showing the current RMS (and peak) in dBFS, a visual meter bar, and a qualitative status (e.g. `No signal` / `Quiet` / `Good` / `Clipping`) updated by a background audio thread over mpsc so the UI stays responsive; stop the stream on toggle, selection change, and launcher close; surface device/stream errors inline. Pass the selected device to DeskDive launches via `DESKDIVE_INPUT_DEVICE=<name>` for interactive and daemon targets (`env_remove` when System default is selected); Save only does not launch; daemon start note that an already-running daemon keeps its previous device until restarted. Add `cpal = "0.18.2"` to the launcher crate (same version already used by DeskDive root Cargo.toml; copy dependency features as needed). Update `opencode/README.md` and `opencode/HANDOVER.md`.
 **Process:** none — one-off
@@ -268,4 +269,4 @@ Update the review screen/save report to show the server plan/status and log loca
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` (use `$env:CARGO_TARGET_DIR='C:\Users\Zagart\AppData\Local\Temp\opencode\deskdive-launcher-target'` if cached; note Cargo.lock changes when cpal is added). Report exact commands/results.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy; launcher feature integrates with the Block 9 env contract.
 **Records:** none — fork has no record system; usage/thresholds documented in `opencode/README.md`.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `feat(launcher): add microphone selector and live input level monitor`
