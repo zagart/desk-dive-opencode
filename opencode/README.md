@@ -43,7 +43,15 @@ cargo build --release --locked
 
 The binary is `opencode/launcher/target/release/deskdive-opencode-launcher` (`.exe` on Windows). In release on Windows it uses the GUI subsystem (no extra console window).
 
-DeskDive lookup order:
+On Windows you can also double-click **`opencode\launcher\launch.bat`** (or run it from `cmd`). It:
+
+- uses `CARGO_TARGET_DIR` when set, otherwise `opencode\launcher\target`;
+- builds the release launcher automatically on first run (with `--locked`) and opens the GUI;
+- if `DESKDIVE_BIN` is not already set, points it at this fork's built `target\release\deskdive.exe`, then `target\debug\deskdive.exe`, then `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe` if present.
+
+Set `DESKDIVE_BIN` before running the `.bat` (or the GUI) to override the DeskDive binary. If the release build needs a different drive, set `CARGO_TARGET_DIR` first (for example `set CARGO_TARGET_DIR=D:\build\launcher-target`), then run `launch.bat`.
+
+DeskDive lookup order in the GUI itself:
 
 1. `DESKDIVE_BIN` environment variable (must point to a file)
 2. `deskdive(.exe)` next to the launcher executable
