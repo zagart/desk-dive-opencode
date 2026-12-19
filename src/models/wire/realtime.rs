@@ -176,6 +176,9 @@ impl InteractiveWire for OpenAiRealtime {
             Outbound::Commit if self.transcription.is_some() => {
                 json!({"type":"input_audio_buffer.commit"}).into()
             }
+            // Transcription sessions never create a model response, and peers
+            // reject `response.create` as an unsupported event.
+            Outbound::Respond if self.transcription.is_some() => Frames::default(),
             other => encode(other, true),
         }
     }

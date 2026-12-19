@@ -767,3 +767,136 @@ async fn standalone_realtime_speech_commits_once_without_creating_a_model_respon
         ]
     );
 }
+
+#[tokio::test]
+async fn standalone_realtime_speech_streams_server_vad_without_creating_a_model_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models = models(
+        &listener,
+        "openai",
+        "openai-realtime",
+        "/v1",
+        r#"model="transcribe""#,
+        r#"speech="peer""#,
+        &SessionMeter::new(None),
+    );
+    let (audio, microphone) = unbounded::<Vec<i16>>();
+    let events = models
+        .speech
+        .open(context(ExecutionMode::Standard), microphone.boxed());
+    let server = async {
+        let mut ws = accept(&listener, "/v1/realtime?intent=transcription", None).await;
+        configure(&mut ws).await;
+        audio.unbounded_send(vec![5, 10]).unwrap();
+        assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+        send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+        send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+        // Transcription sessions never create a model response; peers such
+        // as WhisperLiveKit reject unexpected events and fail the stream.
+        assert!(
+            timeout(Duration::from_millis(200), ws.next())
+                .await
+                .is_err()
+        );
+        send(
+            &mut ws,
+            json!({"type":"conversation.item.input_audio_transcription.delta","delta":"hel"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"conversation.item.input_audio_transcription.delta","delta":"lo"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"hello"}),
+        )
+        .await;
+        drop(audio);
+        assert!(
+            timeout(WAIT, ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .is_close()
+        );
+    };
+    let (events, ()) = tokio::join!(events.try_collect::<Vec<_>>(), server);
+    assert_eq!(
+        events.unwrap(),
+        [
+            SpeechEvent::SpeechStarted,
+            SpeechEvent::Partial("hel".into()),
+            SpeechEvent::Partial("hello".into()),
+            SpeechEvent::Final("hello".into()),
+            SpeechEvent::SpeechEnded
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running WhisperLiveKit server and WLK_PCM pointing to 16 kHz mono PCM16 samples"]
+async fn real_whisperlivekit_speech_streams_partials_and_final() {
+    let pcm_path = std::env::var_os("WLK_PCM")
+        .map(std::path::PathBuf::from)
+        .expect("set WLK_PCM to a 16 kHz mono signed 16-bit little-endian PCM file");
+    let endpoint =
+        std::env::var("WLK_ENDPOINT").unwrap_or_else(|_| "ws://127.0.0.1:8000/v1".into());
+    let bytes = std::fs::read(&pcm_path).expect("read WLK_PCM");
+    assert!(bytes.len() >= 2 && bytes.len().is_multiple_of(2));
+    let samples: Vec<i16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        speech="speech"
+        [providers.speech]
+        kind="openai-realtime"
+        endpoint="{endpoint}"
+        model="whisper-1"
+        "#
+    ))
+    .unwrap();
+    let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(home.path().join("env"));
+    let models = plan
+        .bind(&app, &store, Some(SessionMeter::new(None)))
+        .unwrap();
+    let (audio, microphone) = unbounded::<Vec<i16>>();
+    let mut ctx = context(ExecutionMode::Standard);
+    ctx.deadline = Instant::now() + Duration::from_secs(90);
+    let events = models.speech.open(ctx, microphone.boxed());
+    let feeder = tokio::spawn(async move {
+        for chunk in samples.chunks(320) {
+            if audio.unbounded_send(chunk.to_vec()).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let collected = timeout(
+        Duration::from_secs(60),
+        events.try_collect::<Vec<SpeechEvent>>(),
+    )
+    .await
+    .expect("WhisperLiveKit session timed out")
+    .expect("speech stream failed");
+    feeder.await.unwrap();
+    eprintln!("WhisperLiveKit speech events: {collected:?}");
+    assert!(
+        collected
+            .iter()
+            .any(|event| matches!(event, SpeechEvent::Partial(text) if !text.trim().is_empty()))
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|event| matches!(event, SpeechEvent::Final(text) if !text.trim().is_empty()))
+    );
+}
