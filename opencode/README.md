@@ -74,7 +74,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
    - **External OpenAI Realtime** — model is required (hint `gpt-realtime`), endpoint defaults to `wss://api.openai.com/v1/realtime`, requires an OpenAI API key.
    - **Local compatible realtime** — required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1/realtime`), optional API key.
    - **Local compatible STT** — required model + http/https endpoint (hint `http://127.0.0.1:8080/v1`, `whisper-1` style), optional API key. Voice input feeds the OpenCode desktop model; there are no spoken replies upstream.
-   - **Local live transcription (WebSocket)** — speech-only OpenAI Realtime-compatible transcription server (for example WhisperLiveKit). Required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1`), optional API key. Streaming partials feed the OpenCode desktop model through the desktop speech route; there are no spoken replies upstream.
+   - **Local live transcription (WebSocket)** — speech-only OpenAI Realtime-compatible transcription server (for example WhisperLiveKit). Required model + ws/wss endpoint (hint `ws://127.0.0.1:8000/v1`), optional API key. Streaming partials feed the OpenCode desktop model through the desktop speech route; there are no spoken replies upstream. The **Local WhisperLiveKit server** panel below it can auto-detect, test, start, and stop a WLK process for that endpoint; see "Local live transcription with WhisperLiveKit".
 3. **Review, save and launch** — shows the exact selection, endpoints, config/state paths, credential names (never values), and launch target:
    - Open DeskDive console (`ui`) with the desktop config
    - Start agent session (`run`) with the desktop config (uses local STT if selected)
@@ -90,7 +90,7 @@ The screen 3 review shows the detected binary and has a **Re-scan binary** butto
   - `[providers.opencode_desktop]` `kind = "openai-compat"`, endpoint `https://opencode.ai/inference/go/openai/v1` for `opencode-go` models or `https://opencode.ai/inference/openai/v1` for `opencode` Console models, explicit model, `credential_name = "opencode_api_key"`, `api_key_env = "OPENCODE_API_KEY"`.
   - `[routing]` `brain = "opencode_desktop"`, `decide = "local"`, `motor = "direct"`, `verify = "os"`, and `speech = "disabled"`, `speech = "speech"` for local STT (`[providers.speech]` `kind = "openai-transcribe"` with explicit model/endpoint and optional `credential_name = "speech_api_key"`), or `speech = "speech"` for local live transcription (`[providers.speech]` `kind = "openai-realtime"` with ws/wss endpoint, explicit model, and optional `credential_name = "speech_api_key"`).
 - `~/.config/deskdive/deskdive-live.toml` — separate realtime config for Gemini Live / OpenAI Realtime / local compatible realtime (`[providers.live]`, `routing.speech = "passthrough"`, `routing.brain = "live"`). For OpenCode live it saves the intended `kind = "openai-live"`, endpoint `https://opencode.ai/inference/openai/v1`, model, and `credential_name = "opencode_api_key"`; see limitations below.
-- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (choices, endpoints, paths, launch-supported flag); **no secrets**.
+- `~/.config/deskdive-opencode/onboarding.toml` — launcher state (choices, endpoints, paths, launch-supported flag, and optional `[local_server]` WLK settings); **no secrets**. Managed WLK logs go to `~/.config/deskdive-opencode/logs/wlk.log`.
 - Credentials (via DeskDive CLI, stored in DeskDive's owner-only `~/.config/deskdive/env`):
   - `opencode_api_key`
   - `gemini_api_key`
@@ -123,17 +123,55 @@ Pricing/billing notes:
 
 ### Local live transcription with WhisperLiveKit
 
+#### One-time WLK install
+
 Verified on 2026-12-19 against WhisperLiveKit `main` (commit `22e14b3`): the OpenAI Realtime-compatible `/v1/realtime` transcription endpoint was added after PyPI 0.2.28, so install from git main until a newer release ships it:
 
 ```sh
 pip install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
+```
+
+A dedicated virtualenv keeps the install isolated and is auto-detected (for example `%TEMP%\opencode\wlk-venv` on Windows):
+
+```powershell
+python -m venv "$env:TEMP\opencode\wlk-venv"
+& "$env:TEMP\opencode\wlk-venv\Scripts\pip" install "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"
+```
+
+The launcher does not install WLK itself. Point it at an existing install with **Auto-detect** or enter the executable path manually (for example the venv's `Scripts\wlk.exe` on Windows or `bin/wlk` on Unix), or choose program type **Python program** with prefix arguments `-m whisperlivekit`. Discovery order for Auto-detect: `WLK_BIN` → `WLK_PYTHON` → saved path (`onboarding.toml`) → `wlk` on `PATH` → `VIRTUAL_ENV` → common venv roots (`%TEMP%\opencode\wlk-venv`, `~/.local/share/whisperlivekit`, `~/.venv`, `~/venv`, `~/.local/venvs/whisperlivekit`, and `.venv`/`venv` in the working directory). An invalid explicit `WLK_BIN`/`WLK_PYTHON` override is reported instead of being silently ignored.
+
+#### Launcher-managed workflow
+
+In launcher step 2 choose **Local live transcription (WebSocket)**:
+
+- Model `whisper-1` (any label; WLK ignores it and uses its configured backend), endpoint auto-filled from the local server host/port (`ws://127.0.0.1:8000/v1` by default; it must match the local server endpoint), no API key unless you pass `--api-token`.
+- The **Local WhisperLiveKit server** panel controls the server; no separate server terminal is needed. Configure:
+  - program type **WLK executable** or **Python program** (with prefix args such as `-m whisperlivekit`) and path; **Auto-detect** fills the program from the discovery order above;
+  - defaults: backend `faster-whisper`, backend policy `localagreement`, model `base`, language `en`, host `127.0.0.1`, port `8000`;
+  - optional extra arguments and environment overrides (`KEY=VALUE` per line). Managed flags (`--backend`, `--backend-policy`, `--model`, `--lan`, `--host`, `--port`, `--session-idle-timeout`) cannot be overridden through extra arguments, and secret-looking environment names (`*KEY*`, `*TOKEN*`, `*SECRET*`, …) are rejected because launcher state stores no secrets.
+- The panel shows derived endpoint/health URLs, command preview, status (`Not configured` / `Stopped` / `Starting` / `Running` / `Failed`), last error, and a live log tail, with **Test** (health probe), **Start**, **Stop**, **Auto-detect**, and **Refresh log** buttons. Saved `[local_server]` settings in `~/.config/deskdive-opencode/onboarding.toml` are restored when the launcher starts; **Save only** persists settings without starting the server.
+- **`--session-idle-timeout 0` is added automatically** as the last argument of every managed start. WLK otherwise closes a session after 60 s without a *client event*, sending `error` (`session_idle_timeout`) and close 1001; DeskDive's 20 s WebSocket protocol ping does not reset that timer, and DeskDive treats the error as fatal. Verified with a 3 s timeout: WLK closed at 3.0 s despite pings; with `0` the session stayed open.
+- Launch behavior when Local live transcription is selected:
+  - **Save only** writes config + state and does not start the server.
+  - **Console UI** and **Agent session** ensure a healthy server before launching: a healthy server already running at the configured health URL is reused and never stopped; otherwise the launcher starts managed WLK, waits for health (startup timeout 120 s), and launches DeskDive. Managed WLK stops when the launched DeskDive process exits or when the launcher closes. If the server fails to start, DeskDive launch is skipped with an inline error while saved config/state remain; an unhealthy non-WLK response at the health URL refuses to start another server. An externally started server is never stopped.
+  - **Daemon start** ensures a healthy server, starts the daemon, and leaves launcher-managed WLK **detached** after the launcher exits (the daemon keeps using it). While the launcher is still open, **Stop** in the panel still stops that managed server. If daemon start fails, the managed server is not detached (it stops when the launcher closes). An externally started server is never stopped or detached.
+- Managed WLK stdout/stderr go to `~/.config/deskdive-opencode/logs/wlk.log` (Windows: `%USERPROFILE%\.config\deskdive-opencode\logs\wlk.log`), truncated on each managed start; the log tail is shown in the panel and on step 3.
+- The same command can still be run manually for debugging/testing:
+
+```sh
 wlk serve --backend faster-whisper --backend-policy localagreement --model base --lan en --host 127.0.0.1 --port 8000 --session-idle-timeout 0
 ```
 
-- In the launcher choose **Local live transcription (WebSocket)**, model `whisper-1` (any label; WLK ignores it and uses its configured backend), endpoint `ws://127.0.0.1:8000/v1`, no API key unless you pass `--api-token`.
-- **Always pass `--session-idle-timeout 0`** (or a value longer than any silent pause). WLK closes a session after 60 s without a *client event* by default, sending `error` (`session_idle_timeout`) and close 1001; DeskDive's 20 s WebSocket protocol ping does not reset that timer, and DeskDive treats the error as fatal. Verified with a 3 s timeout: WLK closed at 3.0 s despite pings; with `0` the session stayed open.
-- `--backend-policy localagreement` is needed to use faster-whisper directly; WLK's default `simulstreaming` policy uses its bundled Whisper/PyTorch backend. On a machine without CUDA runtime DLLs, ctranslate2 may auto-select CUDA and fail on `cublas64_12.dll`; set `CUDA_VISIBLE_DEVICES=-1` to force CPU (used for the protocol verification; GPU latency was not benchmarked).
+- `--backend-policy localagreement` is needed to use faster-whisper directly; WLK's default `simulstreaming` policy uses its bundled Whisper/PyTorch backend.
 - The fork patch suppresses `response.create` on server VAD stop for transcription sessions; WLK rejects any event other than append/commit/clear/session.update with `unsupported_event`. Server VAD boundaries arrive as `SpeechStarted` / `Partial` / `Final` / `SpeechEnded` events in DeskDive.
+
+#### Troubleshooting
+
+- **CUDA/cuBLAS errors (`cublas64_12.dll` missing, ctranslate2 CUDA failure):** ctranslate2 may auto-select CUDA even without the CUDA runtime DLLs. Add an environment override `CUDA_VISIBLE_DEVICES=-1` in the local server panel (or prefix manual starts with it) to force CPU. The protocol verification and lifecycle test ran CPU-only; GPU latency was not benchmarked.
+- **WLK missing the realtime endpoint (`404` / `unsupported_event` on `/v1/realtime`):** PyPI 0.2.28 predates the OpenAI Realtime endpoint. Reinstall from git main (`pip install --force-reinstall "git+https://github.com/QuentinFuxa/WhisperLiveKit.git"`), then use **Auto-detect** or point the path at that install's `wlk`.
+- **`session_idle_timeout` / error after a quiet pause:** the server was started without `--session-idle-timeout 0`. Launcher-managed starts always add it; add it to manual commands or use the panel **Start**.
+- **Port already in use / wrong server:** if a healthy server already answers the health URL, the launcher reuses it as external and will not stop or detach it; if something answers but is unhealthy, the launcher refuses to start WLK on that URL. Choose another host/port in the panel (the endpoint follows), stop the other process, or use **Test** to inspect `/health`.
+- **Start fails:** check **Last error**, the panel **Server log tail**, and `~/.config/deskdive-opencode/logs/wlk.log`; an early exit or timeout includes the log tail in the error.
 
 ### Tests and verification
 
@@ -165,15 +203,24 @@ DESKDIVE_BIN=/path/to/deskdive cargo test --test real_key_smoke -- --ignored
 # credential via the DeskDive CLI, validates config show/credential list,
 # launches daemon start, checks status, stops it
 DESKDIVE_BIN=/path/to/deskdive cargo test --test isolated_full_flow -- --ignored
+
+# Launcher-managed WLK lifecycle: discovers WLK (WLK_BIN or auto-detect), starts
+# it on a free loopback port with CUDA_VISIBLE_DEVICES=-1, waits for health,
+# asserts Running (managed), stops it, and verifies process/port are gone.
+# Skips cleanly if the chosen port already has a listener. Set WLK_ALLOW_CUDA=1
+# to keep the default GPU selection instead of forcing CPU.
+WLK_BIN=/path/to/wlk cargo test --test real_wlk_managed_lifecycle -- --ignored --nocapture
 ```
 
 `isolated_full_flow` refuses to run unless `paths::home_dir()` equals `DESKDIVE_VERIFY_HOME`, so it cannot overwrite a real profile. On Windows it also requires that no other DeskDive daemon is holding the per-user IPC pipe. Verified during development against the real OpenCode key in an isolated profile using the fork's built binary (catalog fetch, Go desktop config, credential storage via `deskdive credential set --stdin`, `config show`, `daemon start`/status/stop, and real Go/Console inference calls reporting `go-plus` / `balance`).
 
+`real_wlk_managed_lifecycle` verified on 2026-12-19 against `%LOCALAPPDATA%\Temp\opencode\wlk-venv\Scripts\wlk.exe`: passed in ~13 s (managed start with `CUDA_VISIBLE_DEVICES=-1`, health `HTTP 200 status=ok ready=true backend=faster-whisper`, `Running (managed)`, stop, PID/port gone), and also passed with auto-discovery (no `WLK_BIN`). The root real WLK speech test `real_whisperlivekit_speech_streams_partials_and_final` was re-verified the same day against WLK started on `127.0.0.1:8000` with `CUDA_VISIBLE_DEVICES=-1` and `--session-idle-timeout 0` using `WLK_PCM=%LOCALAPPDATA%\Temp\opencode\wlk-sample-16k.pcm`: passed in ~17 s with `Partial`/`Final` events for three utterances.
+
 ## Follow-ups
 
-- **Next session plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — make WhisperLiveKit server management part of the launcher UI (auto-manage process start/health/stop, auto-detect + path picker, status/logs, launcher-only).
+- **Local live transcription UI plan:** [plans/local-live-transcription-ui.md](plans/local-live-transcription-ui.md) — Blocks 1–5 (managed WLK lifecycle, settings persistence, local-server panel, save/launch orchestration, ignored real WLK lifecycle test + docs) are implemented; Block 6 (owner desktop click-through) remains.
 - Local live speech input research notes: [LOCAL_SPEECH_INPUT_RESEARCH.md](LOCAL_SPEECH_INPUT_RESEARCH.md) (local STT options, hardware fit, integration gaps). Option B (WhisperLiveKit realtime transcription) is implemented and validated; see "Local live transcription with WhisperLiveKit" above.
 - Add an **`openai-live` wire adapter** for OpenCode live (`gpt-live-1.1`; `https://opencode.ai/inference/openai/v1`, Live API session protocol) or an explicit STT+TTS pipeline, then mark OpenCode live launch supported in the launcher and update `deskdive-live.toml` generation/tests.
 - Consider additional voice sources (e.g. OpenCode-hosted STT models via `openai-transcribe`) once tested against DeskDive's transcription client.
-- Optional: make transcription sessions resilient to a peer's application-level idle timeout (e.g. send an allowed no-op event on heartbeat) so WhisperLiveKit works without `--session-idle-timeout 0`; and consider a launcher-managed local server/health check.
+- Optional: make transcription sessions resilient to a peer's application-level idle timeout (e.g. send an allowed no-op event on heartbeat) so WhisperLiveKit works without `--session-idle-timeout 0`.
 - Keep upstream changes additive and minimal; upstream files touched are `src/models/brain/transport.rs`, `src/models/wire/realtime.rs`, and `tests/realtime_suite.rs`.

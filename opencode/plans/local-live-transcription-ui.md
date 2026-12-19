@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** in progress — Blocks 1+ executing on 2026-12-19.
+**Status:** Blocks 1–5 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -54,6 +54,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 2 — subagent — done — commit `feat(launcher): add WLK discovery, health checks, and managed server lifecycle` — Verify green; no leftover test/WLK processes
 - Block 3 — subagent — done — commit `feat(launcher): add local live transcription server panel to step 2` — Verify green
 - Block 4 — subagent — done — commit `feat(launcher): orchestrate managed WLK server across save and launch` — Verify green
+- Block 5 — subagent — done — commit `test(launcher): add real WLK managed lifecycle test and document workflow` — Verify green; ignored `real_wlk_managed_lifecycle` passed against temp WLK venv
 
 ## Shape reference
 
@@ -149,7 +150,7 @@ Update the review screen/save report to show the server plan/status and log loca
 
 #### Block 5: Real WLK smoke test and documentation
 
-**Status:** pending
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Add an ignored launcher integration test (e.g. `real_wlk_managed_lifecycle`) that uses the `local_server` module to start WLK from `WLK_BIN` (or auto-detected path), waits for health, asserts Running, stops it, and verifies the process/port is gone. Update `opencode/README.md` with the user workflow: one-time WLK install/path configuration, auto-detect and path picker, Start/Stop/Test/status/logs, no manual server terminal needed, `--session-idle-timeout 0` handled automatically, daemon-detach behavior, log location, troubleshooting (CUDA DLLs, WLK install from git main). Update `opencode/HANDOVER.md` status/next steps and add a note in `opencode/LOCAL_SPEECH_INPUT_RESEARCH.md` §9. If the existing temp WLK venv is still available, run the ignored test against it and record the result.
 **Process:** none — one-off
@@ -164,7 +165,7 @@ Update the review screen/save report to show the server plan/status and log loca
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`; ignored real WLK lifecycle test passes when WLK is available.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy; docs remain under `opencode/`.
 **Records:** none — fork has no record system; the workflow lives in `opencode/README.md`.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `test(launcher): add real WLK managed lifecycle test and document workflow`
 
 #### Block 6: Owner desktop acceptance
 
