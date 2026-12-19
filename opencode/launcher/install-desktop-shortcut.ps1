@@ -1,6 +1,8 @@
 # Creates a Desktop shortcut for the launcher using paths relative to this script.
 # Run from anywhere: powershell -ExecutionPolicy Bypass -File opencode\launcher\install-desktop-shortcut.ps1
 
+param([switch]$IfMissing)
+
 $ErrorActionPreference = 'Stop'
 
 $launcherDir = $PSScriptRoot
@@ -16,6 +18,9 @@ if (-not $desktop) {
 }
 
 $shortcutPath = Join-Path $desktop 'DeskDive OpenCode.lnk'
+if ($IfMissing -and (Test-Path -LiteralPath $shortcutPath)) {
+    exit 0
+}
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $launchBat

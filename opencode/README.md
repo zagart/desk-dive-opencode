@@ -49,6 +49,7 @@ On Windows you can also double-click **`opencode\launcher\launch.bat`** (or run 
 
 - uses `CARGO_TARGET_DIR` when set, otherwise `opencode\launcher\target`;
 - builds the release launcher automatically on first run (with `--locked`) and opens the GUI;
+- creates a Desktop shortcut on first run if missing (via `install-desktop-shortcut.ps1`, relative to the script);
 - if `DESKDIVE_BIN` is not already set, points it at this fork's built `target\release\deskdive.exe`, then `target\debug\deskdive.exe`, then `%LOCALAPPDATA%\DeskDive\bin\deskdive.exe` if present.
 
 Set `DESKDIVE_BIN` before running the `.bat` (or the GUI) to override the DeskDive binary. If the release build needs a different drive, set `CARGO_TARGET_DIR` first (for example `set CARGO_TARGET_DIR=D:\build\launcher-target`), then run `launch.bat`.

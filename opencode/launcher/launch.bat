@@ -35,5 +35,10 @@ if not defined DESKDIVE_BIN if exist "%REPO_ROOT%\target\release\deskdive.exe" s
 if not defined DESKDIVE_BIN if exist "%REPO_ROOT%\target\debug\deskdive.exe" set "DESKDIVE_BIN=%REPO_ROOT%\target\debug\deskdive.exe"
 if not defined DESKDIVE_BIN if exist "%LOCALAPPDATA%\DeskDive\bin\deskdive.exe" set "DESKDIVE_BIN=%LOCALAPPDATA%\DeskDive\bin\deskdive.exe"
 
+rem Install a Desktop shortcut on first run (no-op when it already exists).
+if exist "%~dp0install-desktop-shortcut.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-desktop-shortcut.ps1" -IfMissing >nul 2>nul
+)
+
 start "" "%LAUNCHER%" %*
 endlocal
