@@ -188,6 +188,23 @@ impl Transport {
             value.set_sensitive(true);
             headers.insert(header, value);
         }
+        // OpenCode inference endpoints route Go requests by a stable session ID
+        // and ask non-OpenCode clients to identify themselves.
+        if base
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+            && (base.path().starts_with("/inference/") || base.path().starts_with("/zen/"))
+        {
+            headers.insert(
+                "x-opencode-session",
+                HeaderValue::from_str(&format!("deskdive-{}", uuid::Uuid::new_v4()))
+                    .map_err(|_| ModelError::Config("Invalid OpenCode session ID".into()))?,
+            );
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                HeaderValue::from_static(concat!("deskdive-opencode/", env!("CARGO_PKG_VERSION"))),
+            );
+        }
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -634,5 +651,35 @@ mod tests {
             assert!(!format!("{client:?}").contains("not-a-real-credential"));
             assert!(!format!("{client:?}").contains("private-route"));
         }
+    }
+
+    #[test]
+    fn opencode_inference_endpoints_send_a_session_id_and_client_user_agent() {
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/openai/v1",
+            "https://opencode.ai/zen/go/v1",
+        ] {
+            let client = Transport::new(endpoint, Some("test-key"), "authorization").unwrap();
+            let session = client.headers.get("x-opencode-session").unwrap();
+            assert!(session.to_str().unwrap().starts_with("deskdive-"));
+            assert!(
+                client
+                    .headers
+                    .get(reqwest::header::USER_AGENT)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("deskdive-opencode/")
+            );
+        }
+        let other = Transport::new(
+            "https://api.example.test/v1",
+            Some("test-key"),
+            "authorization",
+        )
+        .unwrap();
+        assert!(other.headers.get("x-opencode-session").is_none());
+        assert!(other.headers.get(reqwest::header::USER_AGENT).is_none());
     }
 }
