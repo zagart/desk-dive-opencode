@@ -31,7 +31,7 @@ It may **not** be for you yet if you need a finished double-click installer, ful
 
 - [ ] A **Windows 10/11 PC** (Linux and macOS are untested/unsupported for this fork; see above).
 - [ ] An internet connection.
-- [ ] An **OpenCode API key** (from your OpenCode account/Console). Only if you choose External Gemini Live or External OpenAI Realtime do you also need that provider's key.
+- [ ] A **paid OpenCode API key**: an OpenCode account/workspace with an active **OpenCode Go subscription** or **prepaid Console balance**. OpenCode's free-tier chat models only work inside the OpenCode app — other tools receive HTTP 403 — so DeskDive and the launcher need a paid OpenCode key for the desktop model (Go is about $10/month; Console is pay-as-you-go from prepaid balance). Only if you choose External Gemini Live or External OpenAI Realtime do you also need that provider's key.
 - [ ] **Rust 1.95 or newer**, installed from <https://rustup.rs> with its standard Windows installer — needed to build this fork's DeskDive binary and the launcher.
 - [ ] **Several GB of free disk space** for the Rust builds. The first release builds can take several minutes.
 - [ ] Optional, for voice input: a **microphone or headset**.
@@ -90,7 +90,7 @@ In the same `opencode\launcher` folder, double-click **`launch.bat`** ([launcher
 
 ### 6. Wizard screen 1: OpenCode API key
 
-1. Type or paste your **OpenCode API key** into the key field.
+1. Type or paste your **OpenCode API key** into the key field. It must belong to a workspace with an OpenCode Go subscription or Console balance — free-tier OpenCode models do not work with DeskDive.
    - If you are signed in with the OpenCode CLI on this computer, the optional load button can read the key from `%USERPROFILE%\.local\share\opencode\auth.json`.
 2. Wait a moment, or press **Validate key** / Enter. The wizard checks the key with OpenCode and loads the model catalog. Validation also starts automatically after a short pause.
 3. External Gemini/OpenAI keys, if you choose those live sources, are entered on screen 2.
@@ -176,7 +176,8 @@ Click **Save & launch** (or **Save configuration** for Save only). Existing file
 | Area | What to expect today |
 | --- | --- |
 | **Installing** | No packaged installer or fork GitHub Release yet. Download the `opencode` branch ZIP in a browser, install Rust from rustup.rs, double-click `build-deskdive.bat`, then double-click `launch.bat` (which builds the launcher on first run). Upstream v0.4.0 release binaries do not include this fork's patches. |
-| **OpenCode desktop model** | Pick from the validated catalog (chat models with image input and `chat-completions`). `opencode-go/deepseek-v4.1-flash` is recommended when available and bills the **Go allowance**; OpenCode **Console** models bill the **Console balance**. |
+| **OpenCode desktop model** | Pick from the validated catalog (chat models with image input and `chat-completions`). `opencode-go/deepseek-v4.1-flash` is recommended when available and bills the **Go allowance**; OpenCode **Console** models bill the **Console balance**. A paid OpenCode plan/balance is required. |
+| **Free OpenCode tier** | **Not usable with DeskDive/launcher.** OpenCode's free-tier chat models only work inside the OpenCode app; other tools receive HTTP 403 even with a Console API key, and the launcher's Console catalog lists no free models. Use an OpenCode Go subscription or prepaid Console balance. |
 | **Local live transcription (recommended voice path)** | Works with WhisperLiveKit (WLK) installed from git `main`. The launcher auto-detects, starts, health-checks, stops, and logs WLK for you. It is **STT voice input only**: your speech becomes text for the desktop model, and **replies are text only — no TTS / spoken replies**. |
 | **OpenCode live (`gpt-live-1.1`)** | Can be selected and saved, but **`Start live talk session` stays disabled** until the fork adds an `openai-live` adapter (`gpt-live-1.1` uses OpenAI's newer Live API, not OpenAI Realtime). Billed from **Console balance**, not the Go allowance (`$0.05/min` active at time of research), and expected to be expensive. |
 | **External Gemini Live / OpenAI Realtime / Local compatible realtime** | Full realtime live-talk sessions launch today. External providers bill you directly; local realtime needs your own compatible server. |
@@ -187,7 +188,7 @@ Click **Save & launch** (or **Save configuration** for Save only). Existing file
 | **Performance** | Verified **CPU-only**; **GPU latency/quality is not benchmarked**. A first WLK start can take roughly 10+ seconds while the `base` model loads on CPU, and CPU transcription may lag behind speech. |
 | **Readiness** | Early MVP. Automated tests cover config/state generation, credential redaction, microphone level logic, managed WLK lifecycle, and a real CPU WLK transcription stream; a full human click-through of the desktop wizard on a clean machine is still pending, so expect rough edges. |
 
-**Costs at a glance:** the Go desktop model uses your OpenCode Go allowance; Console models and OpenCode-hosted realtime/transcription/speech models bill your OpenCode Console balance; External Gemini/OpenAI bill those providers; local WhisperLiveKit uses your own computer (no per-minute API fee).
+**Costs at a glance:** the Go desktop model uses your paid OpenCode Go allowance (about $10/month); Console models and OpenCode-hosted realtime/transcription/speech models bill your prepaid OpenCode Console balance; External Gemini/OpenAI bill those providers; local WhisperLiveKit and microphone input use your own computer (no per-minute API fee, but the desktop model still needs a paid OpenCode key). OpenCode's free-tier models are not usable outside the OpenCode app.
 
 ## Privacy and your API keys
 

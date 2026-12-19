@@ -35,6 +35,7 @@ The launcher is its own Cargo project (`[workspace]` in `opencode/launcher/Cargo
 ### Requirements and build
 
 - **Windows 10/11 is the only tested and supported platform for this fork's launcher and `.bat` helpers.** Linux and macOS are untested/unsupported for this fork: there are no `.bat` helpers for them, the launcher build/run has not been verified there, and DeskDive's Linux audio backend uses external `arecord`/`aplay` and ignores `DESKDIVE_INPUT_DEVICE` (see "Microphone selection and live input-level test").
+- **A paid OpenCode key is required**: an OpenCode API key on a workspace with an active OpenCode Go subscription or prepaid Console balance. OpenCode's free-tier chat models are restricted to the OpenCode client and return HTTP 403 to other harnesses even with a Console API key; the authenticated Console catalog the launcher uses lists no free models.
 - Rust **1.95+** (eframe/egui 0.38.1 requires it; verified with Rust 1.97.1)
 - A built DeskDive binary that supports the v1 config format (`deskdive` from this fork or upstream v0.4+); on Windows use `build-deskdive.bat` to build this fork's binary (see below)
 - The launcher uses `cpal = "0.18.2"` (same version as DeskDive) for microphone selection and the live level test. On Windows it needs no extra audio packages. The dependency still resolves cpal's platform host on other systems (on Linux, cpal's ALSA host needs ALSA development headers, `alsa.pc`, at build time), but Linux/macOS builds are untested/unsupported for this fork.
@@ -128,6 +129,7 @@ Exit codes from `deskdive` are shown inline; failures never print secret values 
 
 Pricing/billing notes:
 
+- **OpenCode's free-tier chat models cannot be used with DeskDive or the launcher:** they are restricted to the OpenCode client and other harnesses receive HTTP 403 even with a Console API key (per OpenCode Console harness docs); the authenticated Console catalog (`/console/api/v1/models`) lists only paid Go/Console models, with no free/zero-price entries. A paid OpenCode Go subscription (e.g. $10/month) or prepaid Console balance is required.
 - OpenCode **Go** (`opencode-go`) currently exposes only `deepseek-v4.1-flash` (chat, text+image input). Go endpoint `https://opencode.ai/inference/go/openai/v1` requires `x-opencode-session` and asks clients to send a custom User-Agent; the fork's transport patch adds both. Requests bill the Go allowance (`go-plus`).
 - OpenCode **Console** (`opencode`) models use `https://opencode.ai/inference/openai/v1` and bill the **Console balance**. The same session header/User-Agent is sent there by the patch; verified responses still report `billing_source = "balance"` (session header only adds routing/caching affinity).
 - OpenCode-hosted **realtime, transcription, speech/TTS, image, video, and embedding** models are billed from **Console balance**, not the Go allowance. OpenCode live is expected to be expensive compared with external/local voice; local STT is the simplest supported voice-input path today.
