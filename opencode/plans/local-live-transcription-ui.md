@@ -1,6 +1,6 @@
 # Plan: Launcher-managed local live transcription (WhisperLiveKit)
 
-**Status:** Blocks 1–5, 7, 8 completed and verified on 2026-12-19; Block 6 (owner desktop click-through) pending.
+**Status:** Blocks 1–5, 7, 8 completed and verified on 2026-12-19; Blocks 9–10 (microphone selector + live input level) in progress; Block 6 (owner desktop click-through) pending.
 **Date:** 2026-12-19
 
 ## Outcome, acceptance, and decision rights
@@ -30,10 +30,11 @@
 **Standing directive:** Implement the plan in the next session; owner does the final desktop click-through.
 **Owner follow-up (2026-12-19):** Add an optional WhisperLiveKit install bootstrap batch that creates a venv and pip-installs WLK from git main when missing (Block 7); no change to auto-manage control or launcher-only control.
 **Owner feedback from Block 6 (2026-12-19):** The live transcription model (`whisper-1`) had to be retyped after saving/reopening; restore saved live source, model, and endpoint selections (and desktop selection when available) on launcher startup (Block 8).
+**Owner follow-up (2026-12-19):** Add a launcher microphone selector with a live input-level (noise) readout so the user can tell whether the voice input device is working, and pass the selected device to DeskDive (Blocks 9–10). This authorizes one small isolated upstream DeskDive patch in `src/audio/native.rs` to honor the selected input device name via `DESKDIVE_INPUT_DEVICE`; no other upstream edits.
 
 ## Summary
 
-8 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block + 1 owner-feedback restore-on-startup fix block delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change.
+10 blocks (5 implementation/docs blocks + 1 owner follow-up WLK install bootstrap block + 1 owner-feedback restore-on-startup fix block + 2 owner-follow-up microphone selector/level blocks (tiny upstream DeskDive input-device env patch + launcher mic panel) delegated to subagents + 1 owner acceptance block). Estimated effort: ~3–5 hours of agent work plus owner click-through. No upstream DeskDive files are expected to change except the small isolated `src/audio/native.rs` input-device patch in Block 9.
 
 ## Delegation
 
@@ -59,6 +60,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 - Block 5 — subagent — done — commit `test(launcher): add real WLK managed lifecycle test and document workflow` — Verify green; ignored `real_wlk_managed_lifecycle` passed against temp WLK venv
 - Block 7 — subagent — done — commit `feat(launcher): add optional WLK install bootstrap batch` — Verify green; skip/error paths tested, fresh network install path not exercised
 - Block 8 — subagent — done — commit `fix(launcher): restore saved live selections on startup` — Verify green
+- Block 9 — subagent — done — commit `feat(audio): honor DESKDIVE_INPUT_DEVICE input selection` — Verify `cargo test --locked --lib audio` and `cargo fmt --all -- --check` green
 
 ## Shape reference
 
@@ -227,3 +229,43 @@ Update the review screen/save report to show the server plan/status and log loca
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (launcher-only change; no upstream edits; no secrets in state).
 **Records:** none — fork has no record system.
 **Commit:** `fix(launcher): restore saved live selections on startup`
+
+#### Block 9: DeskDive input-device override via `DESKDIVE_INPUT_DEVICE` (owner follow-up)
+
+**Status:** completed
+**Delegate:** subagent
+**Scope:** Make DeskDive honor a selected microphone device name via the `DESKDIVE_INPUT_DEVICE` environment variable: in `src/audio/native.rs`, when the variable is unset or blank keep the current `default_input_device()` behavior; when set, pick the input device whose name matches the trimmed requested name case-insensitively (exact name match), and if none matches return a clear `AudioError` (e.g. `AudioError::Capture("Configured input device not found: ...")`). Keep a tiny isolated upstream patch; no config/TOML schema changes; add a pure helper for name matching with unit tests (case-insensitive/trim/exact match/missing).
+**Process:** none — one-off
+**Requires:** nothing
+**Blocked by:** none
+**Write scope:** `src/audio/native.rs`
+**Context:** `src/audio/native.rs` (`microphone()` currently uses `cpal::default_host().default_input_device()`, `build_stream!` macro, `input` builder; `AudioError` from `src/audio/mod.rs`: `Unavailable(String)`, `Capture(String)`, `Playback(String)`); `Cargo.toml` (`cpal = "0.18.2"`); `opencode/HANDOVER.md` fork policy (small isolated upstream patches allowed when unavoidable); the launcher (Block 10) will set `DESKDIVE_INPUT_DEVICE` on DeskDive launches. Device names come from `cpal::Device::name()`.
+**Tasks:**
+1. Add `DESKDIVE_INPUT_DEVICE` handling in `microphone()`: trim var; unset/blank -> default input device as before; set -> enumerate host input devices, match name case-insensitively/trimmed; missing/unavailable -> clear error (`AudioError::Capture` or `Unavailable`, message names the requested device) instead of silently using another mic.
+2. Extract a pure, unit-testable name-matching helper (e.g. matching requested name against device names) and add unit tests in `src/audio/native.rs` (`#[cfg(test)] mod tests`) for trim/case/exact/missing.
+3. Keep formatting/clippy clean.
+**Verify:** run from repo root `cargo test --locked --lib audio` (builds the lib tests and runs audio tests; if the filter matches zero tests adjust to the correct audio test module/filter and report) and `cargo fmt --all -- --check`. Report exact commands/results. Do not modify `Cargo.toml`/`Cargo.lock`.
+**Shape:** minimal isolated upstream patch allowed by the fork policy; no schema/interface changes beyond the env var.
+**Records:** none — fork has no record system.
+**Commit:** `feat(audio): honor DESKDIVE_INPUT_DEVICE input selection`
+
+#### Block 10: Launcher microphone selector and live input-level monitor (owner follow-up)
+
+**Status:** in_progress
+**Delegate:** subagent
+**Scope:** Add a **Microphone** section to launcher Step 2 (visible whenever a live source other than None is selected, including Local live transcription and Local STT): an input-device selector with a first **System default** entry (showing the resolved default device name when available) plus enumerated cpal input devices and a **Refresh** action; persist a named device selection in launcher state (additive `[audio] input_device = "..."`, no secrets, restored at startup); and a live input-level test (Start/Stop test button) showing the current RMS (and peak) in dBFS, a visual meter bar, and a qualitative status (e.g. `No signal` / `Quiet` / `Good` / `Clipping`) updated by a background audio thread over mpsc so the UI stays responsive; stop the stream on toggle, selection change, and launcher close; surface device/stream errors inline. Pass the selected device to DeskDive launches via `DESKDIVE_INPUT_DEVICE=<name>` for interactive and daemon targets (`env_remove` when System default is selected); Save only does not launch; daemon start note that an already-running daemon keeps its previous device until restarted. Add `cpal = "0.18.2"` to the launcher crate (same version already used by DeskDive root Cargo.toml; copy dependency features as needed). Update `opencode/README.md` and `opencode/HANDOVER.md`.
+**Process:** none — one-off
+**Requires:** Block 9
+**Blocked by:** none
+**Write scope:** `opencode/launcher/Cargo.toml`, `opencode/launcher/Cargo.lock`, `opencode/launcher/src/audio_input.rs` (new), `opencode/launcher/src/lib.rs`, `opencode/launcher/src/config.rs`, `opencode/launcher/src/save.rs`, `opencode/launcher/src/deskdive.rs`, `opencode/launcher/src/app.rs`, `opencode/README.md`, `opencode/HANDOVER.md`
+**Context:** `opencode/launcher/src/app.rs` (`App`, `Step::Models` / `render_live_fields`, `render_local_server_panel` as the background worker + mpsc pattern to mirror, `LocalServerPanel`, `poll_workers`/`logic`, startup restore added in Block 8, `start_save` building `SaveOptions`/`SavePlan`); `opencode/launcher/src/config.rs` (`LauncherState`, `state_toml_with_local_server`, `SavedLauncherState`/`parse_saved_launcher_state`/`load_saved_launcher_state` from Block 8, state tests); `opencode/launcher/src/save.rs` (`SaveOptions`, `SavePlan`, `SaveRuntime` trait `launch`/`launch_monitored`, `DeskDiveRuntime`); `opencode/launcher/src/deskdive.rs` (`launch`, `spawn_interactive`, `LaunchTarget`, tests with temp binaries); `opencode/launcher/Cargo.toml`; `opencode/README.md`; `opencode/HANDOVER.md`; `src/audio/native.rs` (Block 9 env var contract `DESKDIVE_INPUT_DEVICE`; DeskDive uses `cpal::default_host().default_input_device()` unless env var set). Device identifier is the device name string; handle duplicate names by deduping display names or first matching. Level math: mono mix of channels; RMS dBFS = 20*log10(max(rms, 1e-6)) with floor around -120 dBFS; silence -> -120 dBFS; status thresholds e.g. No signal < -60 dBFS, Quiet < -35, Good < -1 (peak < -0.5), Clipping above; choose reasonable thresholds, document meaning in README. Tests must not require a real microphone (pure level/status/parse/state/env tests or injected fake source).
+**Tasks:**
+1. Add `src/audio_input.rs` with device enumeration (`list_input_devices` returning default device name + unique input device names), pure level computation/status, and a background monitor worker (cpal input stream -> mono f32 RMS/peak updates -> mpsc) with clean Start/Stop and Drop/close handling. Add `cpal = "0.18.2"` dependency + lock update.
+2. Add launcher state support for `[audio] input_device` (read at startup, write via save path when a named device is selected; omit table for System default; preserve old state/back-compat; no secrets) and unit tests for round-trip/parse/absence.
+3. Wire device selection into DeskDive launch: `SaveOptions` carries selected device; `SaveRuntime::launch`/`launch_monitored` or equivalent pass it; `deskdive::launch`/`spawn_interactive` set `DESKDIVE_INPUT_DEVICE` when named and remove it for System default; test propagation via fake runtime and a pure env-application helper.
+4. Add the Microphone UI section in Step 2 (shown for non-None live kinds): device selector/System default + Refresh, Test microphone Start/Stop, bar + dBFS readout (RMS and peak) + status label, inline errors; background polling updates UI; stop stream on selection change/app close; restore saved device on startup. Add tests for extracted UI-state/level mapping if practical.
+5. Update README (Microphone section, thresholds, System default vs named device, `DESKDIVE_INPUT_DEVICE`, daemon restart note, troubleshooting no device/silent) and HANDOVER (status, upstream files touched now includes `src/audio/native.rs`).
+**Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` (use `$env:CARGO_TARGET_DIR='C:\Users\Zagart\AppData\Local\Temp\opencode\deskdive-launcher-target'` if cached; note Cargo.lock changes when cpal is added). Report exact commands/results.
+**Shape:** preserves the `opencode/HANDOVER.md` fork policy; launcher feature integrates with the Block 9 env contract.
+**Records:** none — fork has no record system; usage/thresholds documented in `opencode/README.md`.
+**Commit:** `conventional-commit` — fill with the commit subject.

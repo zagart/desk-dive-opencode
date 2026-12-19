@@ -149,12 +149,67 @@ fn microphone(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
     failed: mpsc::Sender<AudioError>,
 ) -> Result<Stream, AudioError> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or_else(|| unavailable(std::io::ErrorKind::NotFound))?;
+    let host = cpal::default_host();
+    let device = match configured_input_device_name() {
+        Some(requested) => select_input_device(&host, &requested)?,
+        None => host
+            .default_input_device()
+            .ok_or_else(|| unavailable(std::io::ErrorKind::NotFound))?,
+    };
     let stream = build_stream!(input, &device, device.default_input_config(), tx, failed);
     stream.play().map_err(unavailable)?;
     Ok(stream)
+}
+
+fn configured_input_device_name() -> Option<String> {
+    std::env::var("DESKDIVE_INPUT_DEVICE")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn select_input_device(host: &cpal::Host, requested: &str) -> Result<Device, AudioError> {
+    let requested = requested.trim();
+    let mut devices: Vec<(Device, String)> = host
+        .input_devices()
+        .map_err(unavailable)?
+        .filter_map(|device| {
+            device
+                .description()
+                .ok()
+                .map(|description| (device, description.name().to_owned()))
+        })
+        .collect();
+    let index = matching_device_index(requested, devices.iter().map(|(_, name)| name.as_str()))
+        .ok_or_else(|| {
+            let available = if devices.is_empty() {
+                "none".to_owned()
+            } else {
+                devices
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            AudioError::Capture(format!(
+                "Configured input device not found: {requested}. Available input devices: {available}. Set DESKDIVE_INPUT_DEVICE to an available name or unset it to use the system default."
+            ))
+        })?;
+    Ok(devices.swap_remove(index).0)
+}
+
+fn matching_device_index<'a>(
+    requested: &str,
+    device_names: impl IntoIterator<Item = &'a str>,
+) -> Option<usize> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let requested = requested.to_lowercase();
+    device_names
+        .into_iter()
+        .position(|name| name.trim().to_lowercase() == requested)
 }
 
 fn input<T: SizedSample>(
@@ -280,6 +335,32 @@ fn output<T: SizedSample + FromSample<f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_device_name_matches_trimmed_case_insensitive_exact_name() {
+        let names = ["Microphone Array", "USB Headset"];
+        assert_eq!(matching_device_index("Microphone Array", names), Some(0));
+        assert_eq!(
+            matching_device_index("  microphone array  ", names),
+            Some(0)
+        );
+        assert_eq!(matching_device_index("\tUSB HEADSET\n", names), Some(1));
+        assert_eq!(
+            matching_device_index("usb headset", ["  USB Headset  "]),
+            Some(0)
+        );
+        assert_eq!(matching_device_index("mikrofon ä", ["Mikrofon Ä"]), Some(0));
+    }
+
+    #[test]
+    fn input_device_name_requires_exact_match_and_reports_missing() {
+        let names = ["USB Headset", "USB Headset 2"];
+        assert_eq!(matching_device_index("USB", names), None);
+        assert_eq!(matching_device_index("USB Headset 1", names), None);
+        assert_eq!(matching_device_index("", names), None);
+        assert_eq!(matching_device_index("   ", names), None);
+        assert_eq!(matching_device_index("USB Headset", [] as [&str; 0]), None);
+    }
 
     #[test]
     fn capture_ignores_xruns_and_reports_device_loss() {
