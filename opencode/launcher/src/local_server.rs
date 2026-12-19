@@ -2,10 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::validate_model_id;
 
@@ -19,12 +22,24 @@ pub const DEFAULT_PORT: u16 = 8000;
 pub const SESSION_IDLE_TIMEOUT_FLAG: &str = "--session-idle-timeout";
 pub const SESSION_IDLE_TIMEOUT_VALUE: &str = "0";
 
+pub const WLK_BIN_ENV: &str = "WLK_BIN";
+pub const WLK_PYTHON_ENV: &str = "WLK_PYTHON";
+pub const LOCAL_SERVER_LOG_FILE: &str = "wlk.log";
+
 const MAX_FIELD_LEN: usize = 200;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_ARG_LEN: usize = 4096;
 const MAX_PYTHON_ARGS: usize = 128;
 const MAX_ENV_KEY_LEN: usize = 256;
 const MAX_ENV_VALUE_LEN: usize = 4096;
+const MAX_HEALTH_BODY_BYTES: usize = 16 * 1024;
+const MAX_LOG_TAIL_BYTES: u64 = 8 * 1024;
+const LOG_SUMMARY_CHARS: usize = 400;
+const HEALTH_SUMMARY_CHARS: usize = 200;
+const DEFAULT_PYTHON_ARGS: [&str; 2] = ["-m", "whisperlivekit"];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MANAGED_FLAGS: [&str; 7] = [
     "--backend",
@@ -525,9 +540,1323 @@ pub fn load_local_server_settings(path: &Path) -> Result<Option<LocalServerSetti
     parse_local_server_state(&source)
 }
 
+// ---------------------------------------------------------------------------
+// WLK discovery
+// ---------------------------------------------------------------------------
+
+/// Where a discovered WhisperLiveKit candidate came from (highest priority first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CandidateSource {
+    /// Explicit environment override (`WLK_BIN` or `WLK_PYTHON`).
+    EnvOverride(&'static str),
+    /// The program saved in launcher settings.
+    SavedSetting,
+    /// The first `wlk` executable found on `PATH`.
+    PathVar,
+    /// The active `VIRTUAL_ENV`.
+    VirtualEnv,
+    /// A well-known virtualenv root containing `wlk`.
+    VenvLocation(PathBuf),
+}
+
+impl CandidateSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::EnvOverride(name) => (*name).to_owned(),
+            Self::SavedSetting => "saved setting".to_owned(),
+            Self::PathVar => "PATH".to_owned(),
+            Self::VirtualEnv => "VIRTUAL_ENV".to_owned(),
+            Self::VenvLocation(root) => format!("venv {}", root.display()),
+        }
+    }
+}
+
+/// A validated WhisperLiveKit launch candidate with its resolved executable file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WlkCandidate {
+    pub program: LocalServerProgram,
+    pub resolved_executable: PathBuf,
+    pub source: CandidateSource,
+}
+
+/// A candidate that was found but rejected (missing file, not executable, invalid saved setting).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedCandidate {
+    pub raw: String,
+    pub source: CandidateSource,
+    pub reason: String,
+    pub explicit_override: bool,
+}
+
+/// Ordered discovery result. `candidates` are valid and priority-ordered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveryReport {
+    pub candidates: Vec<WlkCandidate>,
+    pub rejected: Vec<RejectedCandidate>,
+}
+
+impl DiscoveryReport {
+    /// Highest-priority valid candidate, if any.
+    pub fn best(&self) -> Option<&WlkCandidate> {
+        self.candidates.first()
+    }
+
+    /// Preferred candidate, failing when an explicit `WLK_BIN`/`WLK_PYTHON` override is invalid.
+    pub fn select(&self) -> Result<Option<&WlkCandidate>, String> {
+        if let Some(rejected) = self.rejected.iter().find(|r| r.explicit_override) {
+            return Err(format!(
+                "{} override is invalid: {}",
+                rejected.source.label(),
+                rejected.reason
+            ));
+        }
+        Ok(self.best())
+    }
+}
+
+/// Inputs for deterministic discovery (tests supply temp paths instead of process env).
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryInputs {
+    pub wlk_bin: Option<String>,
+    pub wlk_python: Option<String>,
+    pub path_var: Option<String>,
+    pub virtual_env: Option<String>,
+    pub home_dir: Option<PathBuf>,
+    pub temp_dir: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub saved: Option<LocalServerProgram>,
+}
+
+impl DiscoveryInputs {
+    pub fn from_env(saved: Option<LocalServerProgram>) -> Self {
+        let env_string =
+            |name: &str| env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        Self {
+            wlk_bin: env_string(WLK_BIN_ENV),
+            wlk_python: env_string(WLK_PYTHON_ENV),
+            path_var: env_string("PATH"),
+            virtual_env: env_string("VIRTUAL_ENV"),
+            home_dir: home_dir_from_env(),
+            temp_dir: Some(env::temp_dir()),
+            cwd: env::current_dir().ok(),
+            saved,
+        }
+    }
+}
+
+/// Discover WLK candidates using the current process environment.
+pub fn discover_local_server(saved: Option<&LocalServerProgram>) -> DiscoveryReport {
+    discover_local_server_with(&DiscoveryInputs::from_env(saved.cloned()))
+}
+
+/// Deterministic discovery from explicit inputs.
+///
+/// Priority: `WLK_BIN`, `WLK_PYTHON`, the saved setting, `wlk` on `PATH`,
+/// `VIRTUAL_ENV`, then common virtualenv roots (temp `opencode/wlk-venv`,
+/// home locations, and project-local `.venv`/`venv`). Duplicate executables are
+/// reported once under the first source that found them.
+pub fn discover_local_server_with(inputs: &DiscoveryInputs) -> DiscoveryReport {
+    let mut report = DiscoveryReport::default();
+    let mut seen: Vec<String> = Vec::new();
+    let path_var = inputs.path_var.as_deref();
+    let cwd = inputs.cwd.as_deref();
+
+    if let Some(raw) = nonempty(inputs.wlk_bin.as_deref()) {
+        match resolve_executable(raw, path_var, cwd) {
+            Ok(resolved) => add_wlk_candidate(
+                &mut report,
+                &mut seen,
+                resolved,
+                CandidateSource::EnvOverride(WLK_BIN_ENV),
+            ),
+            Err(reason) => report.rejected.push(RejectedCandidate {
+                raw: raw.to_owned(),
+                source: CandidateSource::EnvOverride(WLK_BIN_ENV),
+                reason,
+                explicit_override: true,
+            }),
+        }
+    }
+
+    if let Some(raw) = nonempty(inputs.wlk_python.as_deref()) {
+        let source = CandidateSource::EnvOverride(WLK_PYTHON_ENV);
+        match resolve_executable(raw, path_var, cwd) {
+            Ok(resolved) => add_python_candidate(
+                &mut report,
+                &mut seen,
+                resolved,
+                default_python_args(),
+                source,
+            ),
+            Err(reason) => report.rejected.push(RejectedCandidate {
+                raw: raw.to_owned(),
+                source,
+                reason,
+                explicit_override: true,
+            }),
+        }
+    }
+
+    if let Some(saved) = &inputs.saved {
+        match saved {
+            LocalServerProgram::Wlk { path } => match resolve_executable(path, path_var, cwd) {
+                Ok(resolved) => add_wlk_candidate(
+                    &mut report,
+                    &mut seen,
+                    resolved,
+                    CandidateSource::SavedSetting,
+                ),
+                Err(reason) => report.rejected.push(RejectedCandidate {
+                    raw: path.clone(),
+                    source: CandidateSource::SavedSetting,
+                    reason,
+                    explicit_override: false,
+                }),
+            },
+            LocalServerProgram::Python { python, args } => {
+                if args.is_empty() {
+                    report.rejected.push(RejectedCandidate {
+                        raw: python.clone(),
+                        source: CandidateSource::SavedSetting,
+                        reason: "Python program requires at least one argument (for example -m whisperlivekit)."
+                            .into(),
+                        explicit_override: false,
+                    });
+                } else {
+                    match resolve_executable(python, path_var, cwd) {
+                        Ok(resolved) => add_python_candidate(
+                            &mut report,
+                            &mut seen,
+                            resolved,
+                            args.clone(),
+                            CandidateSource::SavedSetting,
+                        ),
+                        Err(reason) => report.rejected.push(RejectedCandidate {
+                            raw: python.clone(),
+                            source: CandidateSource::SavedSetting,
+                            reason,
+                            explicit_override: false,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = path_var
+        && let Some(resolved) = find_wlk_on_path(path_var)
+    {
+        add_wlk_candidate(&mut report, &mut seen, resolved, CandidateSource::PathVar);
+    }
+
+    let mut venv_roots: Vec<(PathBuf, CandidateSource)> = Vec::new();
+    if let Some(virtual_env) = nonempty(inputs.virtual_env.as_deref()) {
+        venv_roots.push((PathBuf::from(virtual_env), CandidateSource::VirtualEnv));
+    }
+    if let Some(temp_dir) = &inputs.temp_dir {
+        let root = temp_dir.join("opencode").join("wlk-venv");
+        venv_roots.push((root.clone(), CandidateSource::VenvLocation(root)));
+    }
+    if let Some(home_dir) = &inputs.home_dir {
+        for root in common_home_venvs(home_dir) {
+            venv_roots.push((root.clone(), CandidateSource::VenvLocation(root)));
+        }
+    }
+    if let Some(cwd) = cwd {
+        for root in [cwd.join(".venv"), cwd.join("venv")] {
+            venv_roots.push((root.clone(), CandidateSource::VenvLocation(root)));
+        }
+    }
+
+    let mut venv_seen: Vec<String> = Vec::new();
+    for (root, source) in venv_roots {
+        let root_key = normalized_path_key(&root);
+        if venv_seen.contains(&root_key) {
+            continue;
+        }
+        venv_seen.push(root_key);
+        let candidate = venv_wlk_path(&root);
+        if !candidate.is_file() {
+            continue;
+        }
+        match validate_executable_file(&candidate) {
+            Ok(()) => add_wlk_candidate(&mut report, &mut seen, candidate, source),
+            Err(reason) => report.rejected.push(RejectedCandidate {
+                raw: candidate.to_string_lossy().into_owned(),
+                source,
+                reason,
+                explicit_override: false,
+            }),
+        }
+    }
+
+    report
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn default_python_args() -> Vec<String> {
+    DEFAULT_PYTHON_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect()
+}
+
+fn common_home_venvs(home_dir: &Path) -> [PathBuf; 4] {
+    [
+        home_dir.join(".local").join("share").join("whisperlivekit"),
+        home_dir.join(".venv"),
+        home_dir.join("venv"),
+        home_dir.join(".local").join("venvs").join("whisperlivekit"),
+    ]
+}
+
+fn venv_wlk_path(venv_root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        venv_root
+            .join("Scripts")
+            .join(format!("wlk{}", std::env::consts::EXE_SUFFIX))
+    }
+    #[cfg(not(windows))]
+    {
+        venv_root.join("bin").join("wlk")
+    }
+}
+
+fn resolve_executable(
+    raw: &str,
+    path_var: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("path is empty".into());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() || value.chars().any(std::path::is_separator) {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(cwd) = cwd {
+            cwd.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        validate_executable_file(&candidate)?;
+        return Ok(candidate);
+    }
+    let Some(path_var) = path_var else {
+        return Err(format!("'{value}' was not found on PATH (PATH is not set)"));
+    };
+    let names = command_names(value);
+    for dir in env::split_paths(Path::new(path_var)) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                validate_executable_file(&candidate)?;
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("'{value}' was not found on PATH"))
+}
+
+fn find_wlk_on_path(path_var: &str) -> Option<PathBuf> {
+    let names = command_names("wlk");
+    for dir in env::split_paths(Path::new(path_var)) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() && validate_executable_file(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn command_names(name: &str) -> Vec<String> {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty() || Path::new(name).extension().is_some() {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("{name}{suffix}"), name.to_owned()]
+    }
+}
+
+fn validate_executable_file(path: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => format!("file does not exist: {}", path.display()),
+        _ => format!("cannot access {} ({})", path.display(), error.kind()),
+    })?;
+    if !metadata.is_file() {
+        return Err(format!("not a file: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(format!("file is not executable: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+fn candidate_key(resolved: &Path, program: &LocalServerProgram) -> String {
+    let executable = normalized_path_key(resolved);
+    match program {
+        LocalServerProgram::Wlk { .. } => format!("wlk|{executable}"),
+        LocalServerProgram::Python { args, .. } => {
+            format!("python|{executable}|{}", args.join("\u{1f}"))
+        }
+    }
+}
+
+fn add_wlk_candidate(
+    report: &mut DiscoveryReport,
+    seen: &mut Vec<String>,
+    resolved: PathBuf,
+    source: CandidateSource,
+) {
+    let program = LocalServerProgram::wlk(resolved.to_string_lossy().into_owned());
+    add_candidate(report, seen, program, resolved, source);
+}
+
+fn add_python_candidate(
+    report: &mut DiscoveryReport,
+    seen: &mut Vec<String>,
+    resolved: PathBuf,
+    args: Vec<String>,
+    source: CandidateSource,
+) {
+    let program = LocalServerProgram::python(resolved.to_string_lossy().into_owned(), args);
+    add_candidate(report, seen, program, resolved, source);
+}
+
+fn add_candidate(
+    report: &mut DiscoveryReport,
+    seen: &mut Vec<String>,
+    program: LocalServerProgram,
+    resolved: PathBuf,
+    source: CandidateSource,
+) {
+    let key = candidate_key(&resolved, &program);
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    report.candidates.push(WlkCandidate {
+        program,
+        resolved_executable: resolved,
+        source,
+    });
+}
+
+/// Default log directory: `~/.config/deskdive-opencode/logs/`.
+pub fn default_log_dir() -> PathBuf {
+    default_log_dir_for(home_dir_from_env().as_deref())
+}
+
+/// Log directory for an explicit home directory (testable without touching the process env).
+pub fn default_log_dir_for(home_dir: Option<&Path>) -> PathBuf {
+    match home_dir {
+        Some(home) => home.join(".config").join("deskdive-opencode").join("logs"),
+        None => env::temp_dir().join("deskdive-opencode").join("logs"),
+    }
+}
+
+fn home_dir_from_env() -> Option<PathBuf> {
+    let env_path = |name: &str| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    #[cfg(windows)]
+    {
+        if let Some(profile) = env_path("USERPROFILE") {
+            return Some(profile);
+        }
+        if let Some(drive) = env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())
+            && let Some(path) = env::var_os("HOMEPATH").filter(|v| !v.is_empty())
+        {
+            let mut home = PathBuf::from(drive);
+            home.push(path);
+            return Some(home);
+        }
+        if let Some(home) = env_path("HOME") {
+            return Some(home);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        env_path("HOME")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+
+/// Parsed result of one bounded `GET <health_url>` probe against WLK.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthReport {
+    pub http_status: u16,
+    pub status: Option<String>,
+    pub ready: Option<bool>,
+    pub backend: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl HealthReport {
+    /// Healthy only when WLK answered HTTP 200 with `status = "ok"` and `ready = true`.
+    pub fn is_healthy(&self) -> bool {
+        self.http_status == 200 && self.status.as_deref() == Some("ok") && self.ready == Some(true)
+    }
+
+    pub fn describe(&self) -> String {
+        let status = self.status.as_deref().unwrap_or("?");
+        let ready = match self.ready {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "?",
+        };
+        let mut text = format!("HTTP {}, status={status}, ready={ready}", self.http_status);
+        if let Some(backend) = &self.backend {
+            text.push_str(&format!(", backend={backend}"));
+        }
+        if let Some(detail) = &self.detail {
+            text.push_str(&format!(", detail={detail}"));
+        }
+        if self.is_healthy() {
+            format!("healthy ({text})")
+        } else {
+            text
+        }
+    }
+}
+
+/// Perform a bounded health probe against `url` using `ureq`.
+///
+/// Transport failures (connection refused, timeout) return `Err`. Any HTTP response,
+/// including non-2xx or non-JSON bodies, returns an (unhealthy) `HealthReport`.
+pub fn check_health(url: &str, timeout: Duration) -> Result<HealthReport, String> {
+    let timeout = std::cmp::max(timeout, Duration::from_millis(1));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout)
+        .timeout_write(timeout)
+        .timeout_read(timeout)
+        .timeout(timeout)
+        .build();
+    match agent.get(url).call() {
+        Ok(response) => {
+            let status = response.status();
+            let body = read_health_body(response);
+            Ok(parse_health_report(status, &body))
+        }
+        Err(ureq::Error::Status(status, response)) => {
+            let body = read_health_body(response);
+            Ok(parse_health_report(status, &body))
+        }
+        Err(ureq::Error::Transport(error)) => Err(format!("health check failed: {error}")),
+    }
+}
+
+fn read_health_body(response: ureq::Response) -> String {
+    let mut bytes = Vec::new();
+    let mut reader = response.into_reader().take(MAX_HEALTH_BODY_BYTES as u64);
+    let _ = reader.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn parse_health_report(http_status: u16, body: &str) -> HealthReport {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => {
+            let text_field = |name: &str, max_chars: usize| {
+                value
+                    .get(name)
+                    .and_then(|field| field.as_str())
+                    .map(|text| summarize_text_prefix(text, max_chars))
+                    .filter(|text| !text.is_empty())
+            };
+            let status = text_field("status", 64);
+            let backend = text_field("backend", 64);
+            let detail = text_field("error", HEALTH_SUMMARY_CHARS)
+                .or_else(|| text_field("message", HEALTH_SUMMARY_CHARS));
+            HealthReport {
+                http_status,
+                ready: value.get("ready").and_then(|field| field.as_bool()),
+                status,
+                backend,
+                detail,
+            }
+        }
+        Err(error) => HealthReport {
+            http_status,
+            status: None,
+            ready: None,
+            backend: None,
+            detail: Some(format!("health response was not valid JSON ({error})")),
+        },
+    }
+}
+
+fn summarize_text_prefix(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .take(max_chars)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Managed process lifecycle
+// ---------------------------------------------------------------------------
+
+/// Timing knobs for health probes, readiness waits, and graceful stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalServerTiming {
+    /// Per-request health probe timeout.
+    pub health_timeout: Duration,
+    /// Total time to wait for a spawned WLK process to become healthy.
+    pub startup_timeout: Duration,
+    /// Delay between readiness probes and early-exit checks.
+    pub poll_interval: Duration,
+    /// Grace period between graceful termination and forced kill (Unix process group).
+    pub stop_grace: Duration,
+}
+
+impl Default for LocalServerTiming {
+    fn default() -> Self {
+        Self {
+            health_timeout: Duration::from_secs(1),
+            startup_timeout: Duration::from_secs(120),
+            poll_interval: Duration::from_millis(250),
+            stop_grace: Duration::from_secs(3),
+        }
+    }
+}
+
+/// Who owns the currently running local server process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerOwnership {
+    /// Started by this launcher manager; stopped by `stop`/`Drop`.
+    Managed,
+    /// Already healthy when `start` was called; never stopped by the launcher.
+    External,
+}
+
+/// UI/orchestrator-facing state of the local WLK server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalServerState {
+    Stopped,
+    Starting {
+        pid: u32,
+        log_path: PathBuf,
+    },
+    Running {
+        ownership: ServerOwnership,
+        pid: Option<u32>,
+        log_path: Option<PathBuf>,
+        health: Option<HealthReport>,
+    },
+    Failed {
+        message: String,
+        log_path: Option<PathBuf>,
+    },
+}
+
+impl LocalServerState {
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Starting { pid, .. } => Some(*pid),
+            Self::Running { pid, .. } => *pid,
+            Self::Stopped | Self::Failed { .. } => None,
+        }
+    }
+
+    pub fn log_path(&self) -> Option<&Path> {
+        match self {
+            Self::Starting { log_path, .. } => Some(log_path),
+            Self::Running { log_path, .. } | Self::Failed { log_path, .. } => log_path.as_deref(),
+            Self::Stopped => None,
+        }
+    }
+
+    pub fn is_managed(&self) -> bool {
+        match self {
+            Self::Starting { .. } => true,
+            Self::Running { ownership, .. } => *ownership == ServerOwnership::Managed,
+            Self::Stopped | Self::Failed { .. } => false,
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, Self::Running { health: Some(health), .. } if health.is_healthy())
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Stopped => "Stopped",
+            Self::Starting { .. } => "Starting",
+            Self::Running {
+                ownership: ServerOwnership::Managed,
+                ..
+            } => "Running (managed)",
+            Self::Running {
+                ownership: ServerOwnership::External,
+                ..
+            } => "Running (external)",
+            Self::Failed { .. } => "Failed",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Stopped => "Local server is not running.".into(),
+            Self::Starting { pid, log_path } => format!(
+                "Starting local server (pid {pid}); log: {}",
+                log_path.display()
+            ),
+            Self::Running {
+                ownership, health, ..
+            } => {
+                let owner = match ownership {
+                    ServerOwnership::Managed => "launcher-managed",
+                    ServerOwnership::External => "external",
+                };
+                match health {
+                    Some(report) => format!("{owner} server: {}", report.describe()),
+                    None => {
+                        format!("{owner} server is running but did not answer the health check.")
+                    }
+                }
+            }
+            Self::Failed { message, .. } => message.clone(),
+        }
+    }
+}
+
+struct ManagedChild {
+    child: Child,
+    pid: u32,
+    log_path: PathBuf,
+}
+
+/// Owns discovery-independent lifecycle state for one configured WLK server.
+///
+/// `start` reuses an already-healthy external server without taking ownership.
+/// Only a server spawned by this manager (or its child tree) is stopped by `stop`
+/// and `Drop`; an external server is never terminated.
+pub struct LocalServerManager {
+    settings: LocalServerSettings,
+    log_dir: PathBuf,
+    timing: LocalServerTiming,
+    state: LocalServerState,
+    child: Option<ManagedChild>,
+}
+
+impl LocalServerManager {
+    pub fn new(settings: LocalServerSettings) -> Self {
+        Self {
+            settings,
+            log_dir: default_log_dir(),
+            timing: LocalServerTiming::default(),
+            state: LocalServerState::Stopped,
+            child: None,
+        }
+    }
+
+    pub fn with_log_dir(mut self, log_dir: impl Into<PathBuf>) -> Self {
+        self.log_dir = log_dir.into();
+        self
+    }
+
+    pub fn with_timing(mut self, timing: LocalServerTiming) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    pub fn settings(&self) -> &LocalServerSettings {
+        &self.settings
+    }
+
+    pub fn timing(&self) -> LocalServerTiming {
+        self.timing
+    }
+
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.log_dir.join(LOCAL_SERVER_LOG_FILE)
+    }
+
+    pub fn state(&self) -> &LocalServerState {
+        &self.state
+    }
+
+    /// Replace settings while no managed child is running.
+    pub fn set_settings(&mut self, settings: LocalServerSettings) -> Result<(), String> {
+        let settings = settings.validated()?;
+        if self.child.is_some() {
+            return Err(
+                "Stop the launcher-managed local server before changing its settings.".into(),
+            );
+        }
+        self.settings = settings;
+        self.state = LocalServerState::Stopped;
+        Ok(())
+    }
+
+    /// Start WLK if needed and wait until its health endpoint is ready.
+    ///
+    /// Returns `Ok` only with a healthy state: either an externally started server
+    /// (left untouched, `ownership = External`) or a launcher-managed child.
+    pub fn start(&mut self) -> Result<LocalServerState, String> {
+        let command = match self.settings.command() {
+            Ok(command) => command,
+            Err(message) => {
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: None,
+                };
+                return Err(message);
+            }
+        };
+        let health_url = match self.settings.health_url() {
+            Ok(url) => url,
+            Err(message) => {
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: None,
+                };
+                return Err(message);
+            }
+        };
+
+        if self.child.is_some() {
+            let check = match self.child.as_mut() {
+                Some(managed) => match managed.child.try_wait() {
+                    Ok(None) => Ok(None),
+                    Ok(Some(status)) => Ok(Some((status, managed.log_path.clone()))),
+                    Err(error) => Err(error),
+                },
+                None => Ok(None),
+            };
+            match check {
+                Err(error) => {
+                    return Err(format!(
+                        "Could not check local server process status ({})",
+                        error.kind()
+                    ));
+                }
+                Ok(Some(_)) => {
+                    self.child = None;
+                }
+                Ok(None) => {
+                    let state = self.refresh();
+                    if state.is_healthy() {
+                        return Ok(state);
+                    }
+                    return Err(format!(
+                        "Launcher-managed local server is running but not healthy: {}",
+                        state.detail()
+                    ));
+                }
+            }
+        }
+
+        match check_health(&health_url, self.timing.health_timeout) {
+            Ok(report) if report.is_healthy() => {
+                self.state = LocalServerState::Running {
+                    ownership: ServerOwnership::External,
+                    pid: None,
+                    log_path: None,
+                    health: Some(report),
+                };
+                return Ok(self.state.clone());
+            }
+            Ok(report) => {
+                let message = format!(
+                    "A server is already responding at {health_url} but is not healthy ({}); not starting another WLK process.",
+                    report.describe()
+                );
+                self.state = LocalServerState::Running {
+                    ownership: ServerOwnership::External,
+                    pid: None,
+                    log_path: None,
+                    health: Some(report),
+                };
+                return Err(message);
+            }
+            Err(_) => {}
+        }
+
+        self.spawn_and_wait_ready(&command, &health_url)
+    }
+
+    fn spawn_and_wait_ready(
+        &mut self,
+        command: &LocalServerCommand,
+        health_url: &str,
+    ) -> Result<LocalServerState, String> {
+        let log_path = self.log_path();
+        if let Err(error) = fs::create_dir_all(&self.log_dir) {
+            let message = format!(
+                "Could not create local server log directory {} ({})",
+                self.log_dir.display(),
+                error.kind()
+            );
+            self.state = LocalServerState::Failed {
+                message: message.clone(),
+                log_path: Some(log_path),
+            };
+            return Err(message);
+        }
+        let log_file = match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                let message = format!(
+                    "Could not open local server log {} ({})",
+                    log_path.display(),
+                    error.kind()
+                );
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: Some(log_path),
+                };
+                return Err(message);
+            }
+        };
+        let stderr_file = match log_file.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                let message = format!(
+                    "Could not duplicate local server log handle ({})",
+                    error.kind()
+                );
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: Some(log_path),
+                };
+                return Err(message);
+            }
+        };
+
+        let mut cmd = Command::new(&command.program);
+        cmd.args(&command.args);
+        cmd.envs(&command.env);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr_file));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let message = spawn_error_message(&command.program, &error);
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: Some(log_path),
+                };
+                return Err(message);
+            }
+        };
+        let pid = child.id();
+        self.child = Some(ManagedChild {
+            child,
+            pid,
+            log_path: log_path.clone(),
+        });
+        self.state = LocalServerState::Starting {
+            pid,
+            log_path: log_path.clone(),
+        };
+
+        let deadline = Instant::now() + self.timing.startup_timeout;
+        let mut last_health: Option<String> = None;
+        loop {
+            let exit_check = match self.child.as_mut() {
+                Some(managed) => match managed.child.try_wait() {
+                    Ok(Some(status)) => Ok(Some(status)),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                },
+                None => Ok(None),
+            };
+            match exit_check {
+                Err(error) => {
+                    let _ = self.stop_managed_child();
+                    let message = format!(
+                        "Could not check local server process status ({})",
+                        error.kind()
+                    );
+                    self.state = LocalServerState::Failed {
+                        message: message.clone(),
+                        log_path: Some(log_path.clone()),
+                    };
+                    return Err(message);
+                }
+                Ok(Some(status)) => {
+                    self.child = None;
+                    let mut message =
+                        format!("Local server exited before becoming healthy ({status})");
+                    if let Some(tail) = read_log_tail(&log_path) {
+                        message.push_str(&format!("; log: {tail}"));
+                    }
+                    self.state = LocalServerState::Failed {
+                        message: message.clone(),
+                        log_path: Some(log_path.clone()),
+                    };
+                    return Err(message);
+                }
+                Ok(None) => {}
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let last = last_health.unwrap_or_else(|| "no health response".to_owned());
+                let stop_result = self.stop_managed_child();
+                let mut message = format!(
+                    "Local server did not become healthy within {:?} (last health: {last})",
+                    self.timing.startup_timeout
+                );
+                if let Err(error) = stop_result {
+                    message.push_str(&format!("; failed to stop child: {error}"));
+                }
+                if let Some(tail) = read_log_tail(&log_path) {
+                    message.push_str(&format!("; log: {tail}"));
+                }
+                self.state = LocalServerState::Failed {
+                    message: message.clone(),
+                    log_path: Some(log_path.clone()),
+                };
+                return Err(message);
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let probe_timeout = std::cmp::min(remaining, self.timing.health_timeout);
+            match check_health(health_url, probe_timeout) {
+                Ok(report) if report.is_healthy() => {
+                    let pid = self.child.as_ref().map(|managed| managed.pid);
+                    self.state = LocalServerState::Running {
+                        ownership: ServerOwnership::Managed,
+                        pid,
+                        log_path: Some(log_path),
+                        health: Some(report),
+                    };
+                    return Ok(self.state.clone());
+                }
+                Ok(report) => last_health = Some(report.describe()),
+                Err(error) => last_health = Some(error),
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                continue;
+            }
+            let sleep_for = std::cmp::max(
+                std::cmp::min(
+                    self.timing.poll_interval,
+                    deadline.saturating_duration_since(now),
+                ),
+                Duration::from_millis(1),
+            );
+            std::thread::sleep(sleep_for);
+        }
+    }
+
+    /// Probe health / reap the managed child and update cached state.
+    ///
+    /// A managed child that exited is reported as `Failed` with its log tail.
+    /// Without a managed child, a healthy (or already tracked external) server is
+    /// reported as `Running { ownership: External }`.
+    pub fn refresh(&mut self) -> LocalServerState {
+        let health_url = match self.settings.health_url() {
+            Ok(url) => url,
+            Err(_) => return self.state.clone(),
+        };
+        if self.child.is_some() {
+            enum ChildCheck {
+                Alive,
+                Exited(ExitStatus, PathBuf),
+                Error,
+            }
+            let check = match self.child.as_mut() {
+                Some(managed) => match managed.child.try_wait() {
+                    Ok(None) => ChildCheck::Alive,
+                    Ok(Some(status)) => ChildCheck::Exited(status, managed.log_path.clone()),
+                    Err(_) => ChildCheck::Error,
+                },
+                None => ChildCheck::Error,
+            };
+            match check {
+                ChildCheck::Error => return self.state.clone(),
+                ChildCheck::Exited(status, log_path) => {
+                    self.child = None;
+                    let mut message = format!("Local server exited unexpectedly ({status})");
+                    if let Some(tail) = read_log_tail(&log_path) {
+                        message.push_str(&format!("; log: {tail}"));
+                    }
+                    self.state = LocalServerState::Failed {
+                        message,
+                        log_path: Some(log_path),
+                    };
+                    return self.state.clone();
+                }
+                ChildCheck::Alive => {
+                    let Some((pid, log_path)) = self
+                        .child
+                        .as_ref()
+                        .map(|managed| (managed.pid, managed.log_path.clone()))
+                    else {
+                        return self.state.clone();
+                    };
+                    let health = check_health(&health_url, self.timing.health_timeout).ok();
+                    self.state = LocalServerState::Running {
+                        ownership: ServerOwnership::Managed,
+                        pid: Some(pid),
+                        log_path: Some(log_path),
+                        health,
+                    };
+                    return self.state.clone();
+                }
+            }
+        }
+
+        match check_health(&health_url, self.timing.health_timeout) {
+            Ok(report) => {
+                let track = report.is_healthy()
+                    || matches!(self.state, LocalServerState::Stopped)
+                    || matches!(
+                        self.state,
+                        LocalServerState::Running {
+                            ownership: ServerOwnership::External,
+                            ..
+                        }
+                    );
+                if track {
+                    self.state = LocalServerState::Running {
+                        ownership: ServerOwnership::External,
+                        pid: None,
+                        log_path: None,
+                        health: Some(report),
+                    };
+                }
+            }
+            Err(_) => {
+                if matches!(
+                    self.state,
+                    LocalServerState::Running {
+                        ownership: ServerOwnership::External,
+                        ..
+                    }
+                ) {
+                    self.state = LocalServerState::Stopped;
+                }
+            }
+        }
+        self.state.clone()
+    }
+
+    /// Stop a launcher-managed server and its child process tree.
+    ///
+    /// An externally started server is never terminated; when it is still running
+    /// this returns the refreshed `Running { ownership: External, .. }` state.
+    pub fn stop(&mut self) -> Result<LocalServerState, String> {
+        if self.child.is_some() {
+            self.stop_managed_child()?;
+            self.state = LocalServerState::Stopped;
+            return Ok(self.state.clone());
+        }
+        if matches!(
+            self.state,
+            LocalServerState::Running {
+                ownership: ServerOwnership::External,
+                ..
+            }
+        ) {
+            return Ok(self.refresh());
+        }
+        self.state = LocalServerState::Stopped;
+        Ok(self.state.clone())
+    }
+
+    fn stop_managed_child(&mut self) -> Result<bool, String> {
+        let Some(mut managed) = self.child.take() else {
+            return Ok(false);
+        };
+        let pid = managed.pid;
+
+        // Avoid signalling a PID that already exited (and may have been reused).
+        match managed.child.try_wait() {
+            Ok(Some(_)) => {
+                let _ = managed.child.wait();
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut taskkill = Command::new("taskkill");
+            taskkill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            taskkill
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            taskkill.creation_flags(CREATE_NO_WINDOW);
+            let taskkill_ok = taskkill
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !taskkill_ok {
+                match managed.child.try_wait() {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        let _ = managed.child.kill();
+                    }
+                }
+            }
+            managed.child.wait().map_err(|error| {
+                format!(
+                    "Could not reap local server process {pid} ({})",
+                    error.kind()
+                )
+            })?;
+        }
+        #[cfg(unix)]
+        {
+            send_group_signal("-TERM", pid);
+            let deadline = Instant::now() + self.timing.stop_grace;
+            loop {
+                match managed.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(std::cmp::min(remaining, Duration::from_millis(25)));
+                    }
+                    Err(_) => break,
+                }
+            }
+            send_group_signal("-KILL", pid);
+            let _ = managed.child.wait();
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = managed.child.kill();
+            let _ = managed.child.wait();
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for LocalServerManager {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = self.stop_managed_child();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_group_signal(signal: &str, pid: u32) {
+    let mut command = Command::new("kill");
+    command.args([signal, &format!("-{pid}")]);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = command.status();
+}
+
+fn spawn_error_message(program: &str, error: &std::io::Error) -> String {
+    let reason = match error.kind() {
+        ErrorKind::NotFound => "program not found".to_owned(),
+        ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        kind => kind.to_string(),
+    };
+    format!("Could not start local server '{program}' ({reason}): {error}")
+}
+
+/// Bounded log tail (last 8 KiB, collapsed whitespace, last 400 chars) for error messages.
+fn read_log_tail(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_LOG_TAIL_BYTES {
+        file.seek(SeekFrom::End(-(MAX_LOG_TAIL_BYTES as i64)))
+            .ok()?;
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let char_count = collapsed.chars().count();
+    if char_count <= LOG_SUMMARY_CHARS {
+        Some(collapsed)
+    } else {
+        Some(
+            collapsed
+                .chars()
+                .skip(char_count - LOG_SUMMARY_CHARS)
+                .collect(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
 
     fn default_args(settings: &LocalServerSettings) -> Vec<String> {
         settings.wlk_args().unwrap()
@@ -860,5 +2189,965 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_local_server_settings(&path).unwrap(), Some(settings));
+    }
+
+    // -- Runtime helpers ---------------------------------------------------
+
+    fn write_fake_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"fake executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
+
+    fn wlk_exe_name() -> String {
+        format!("wlk{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    fn reserve_free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn read_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file {} was not written",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    struct TestHealthServer {
+        port: u16,
+        url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl TestHealthServer {
+        fn start(body: &'static str) -> Self {
+            Self::spawn(Some(body), "200 OK")
+        }
+
+        fn start_status(body: &'static str, status: &'static str) -> Self {
+            Self::spawn(Some(body), status)
+        }
+
+        fn hanging() -> Self {
+            Self::spawn(None, "200 OK")
+        }
+
+        fn spawn(body: Option<&'static str>, status: &'static str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                            let mut buffer = [0u8; 1024];
+                            let _ = stream.read(&mut buffer);
+                            match body {
+                                Some(body) => {
+                                    let response = format!(
+                                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(response.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                                None => thread::sleep(Duration::from_millis(100)),
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                url: format!("http://127.0.0.1:{port}/health"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn port(&self) -> u16 {
+            self.port
+        }
+
+        fn url(&self) -> &str {
+            &self.url
+        }
+    }
+
+    impl Drop for TestHealthServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn write_fake_wlk_wrapper(dir: &Path) -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let child_args =
+            "--exact --nocapture --test-threads=1 local_server::tests::fake_wlk_child_entry";
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-wlk.cmd");
+            let script = format!("@echo off\r\n\"{}\" {child_args}\r\n", exe.display());
+            fs::write(&path, script).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-wlk.sh");
+            let script = format!("#!/bin/sh\nexec \"{}\" {child_args}\n", exe.display());
+            fs::write(&path, script).unwrap();
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).unwrap();
+            path
+        }
+    }
+
+    fn fake_settings(wrapper: &Path, port: u16, mode: &str) -> LocalServerSettings {
+        let mut settings = LocalServerSettings {
+            program: LocalServerProgram::wlk(wrapper.to_string_lossy().into_owned()),
+            host: "127.0.0.1".into(),
+            port,
+            ..LocalServerSettings::default()
+        };
+        settings
+            .env
+            .insert("DESKDIVE_FAKE_WLK_MODE".into(), mode.into());
+        settings
+            .env
+            .insert("DESKDIVE_FAKE_WLK_PORT".into(), port.to_string());
+        settings
+    }
+
+    fn fast_timing(startup_timeout: Duration) -> LocalServerTiming {
+        LocalServerTiming {
+            health_timeout: Duration::from_millis(200),
+            startup_timeout,
+            poll_interval: Duration::from_millis(20),
+            stop_grace: Duration::from_millis(400),
+        }
+    }
+
+    fn process_is_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut command = Command::new("tasklist");
+            command.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            command.creation_flags(CREATE_NO_WINDOW);
+            match command.output() {
+                Ok(output) => {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    text.lines().any(|line| {
+                        line.split(',')
+                            .any(|column| column.trim().trim_matches('"') == pid.to_string())
+                    })
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(unix)]
+        {
+            Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    fn assert_process_dead(pid: u32, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !process_is_alive(pid) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label} process {pid} is still alive"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Fake WLK child process. Normal `cargo test` runs see no env marker and return immediately;
+    // the wrapper script re-invokes this test binary with only libtest args plus the marker.
+    #[test]
+    fn fake_wlk_child_entry() {
+        let Ok(mode) = std::env::var("DESKDIVE_FAKE_WLK_MODE") else {
+            return;
+        };
+        if let Ok(pid_file) = std::env::var("DESKDIVE_FAKE_WLK_PID_FILE") {
+            let _ = fs::write(pid_file, std::process::id().to_string());
+        }
+        match mode.as_str() {
+            "healthy" => fake_child_serve(true),
+            "ready-false" => fake_child_serve(false),
+            "exit" => {
+                eprintln!("fake wlk: intentional startup failure");
+                std::process::exit(17);
+            }
+            "hang" => fake_child_hang(),
+            "healthy-with-grandchild" => {
+                let grandchild = spawn_fake_grandchild();
+                if let Ok(pid_file) = std::env::var("DESKDIVE_FAKE_WLK_GRANDCHILD_PID_FILE") {
+                    let _ = fs::write(pid_file, grandchild.id().to_string());
+                }
+                let _keep_grandchild = grandchild;
+                fake_child_serve(true);
+            }
+            "grandchild" => loop {
+                thread::sleep(Duration::from_secs(60));
+            },
+            other => {
+                eprintln!("fake wlk: unknown mode {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    fn spawn_fake_grandchild() -> Child {
+        let exe = std::env::current_exe().unwrap();
+        let mut command = Command::new(exe);
+        command.args([
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "local_server::tests::fake_wlk_child_entry",
+        ]);
+        command.env("DESKDIVE_FAKE_WLK_MODE", "grandchild");
+        command.env_remove("DESKDIVE_FAKE_WLK_PID_FILE");
+        command.env_remove("DESKDIVE_FAKE_WLK_GRANDCHILD_PID_FILE");
+        command.stdin(Stdio::null());
+        command.spawn().expect("spawn fake grandchild")
+    }
+
+    fn fake_child_port() -> u16 {
+        std::env::var("DESKDIVE_FAKE_WLK_PORT")
+            .expect("fake wlk port env")
+            .parse()
+            .expect("fake wlk port number")
+    }
+
+    fn fake_child_serve(ready: bool) {
+        let port = fake_child_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        println!("fake wlk listening on 127.0.0.1:{port}");
+        if let Ok(cuda) = std::env::var("CUDA_VISIBLE_DEVICES") {
+            println!("fake wlk CUDA_VISIBLE_DEVICES={cuda}");
+        }
+        let _ = std::io::stdout().flush();
+        let body = if ready {
+            r#"{"status":"ok","backend":"faster-whisper","ready":true}"#
+        } else {
+            r#"{"status":"ok","backend":"faster-whisper","ready":false}"#
+        };
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+
+    fn fake_child_hang() {
+        let port = fake_child_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        println!("fake wlk hanging on 127.0.0.1:{port}");
+        let _ = std::io::stdout().flush();
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    }
+
+    // -- Discovery tests ---------------------------------------------------
+
+    #[test]
+    fn discovery_orders_overrides_saved_path_and_venvs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin_dir = root.join("bin");
+        let path_wlk = bin_dir.join(wlk_exe_name());
+        write_fake_executable(&path_wlk);
+
+        let override_wlk = root.join("custom").join(wlk_exe_name());
+        write_fake_executable(&override_wlk);
+        let override_python = root
+            .join("custom")
+            .join(format!("python{}", std::env::consts::EXE_SUFFIX));
+        write_fake_executable(&override_python);
+
+        let saved_wlk = root.join("saved").join("saved-wlk");
+        write_fake_executable(&saved_wlk);
+
+        let home = root.join("home");
+        let home_venv = home.join(".venv");
+        write_fake_executable(&venv_wlk_path(&home_venv));
+
+        let temp = root.join("temp");
+        let temp_venv = temp.join("opencode").join("wlk-venv");
+        write_fake_executable(&venv_wlk_path(&temp_venv));
+
+        let active_venv = root.join("active-venv");
+        write_fake_executable(&venv_wlk_path(&active_venv));
+
+        let path_var = env::join_paths([&bin_dir])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let base_inputs = DiscoveryInputs {
+            wlk_bin: None,
+            wlk_python: None,
+            path_var: Some(path_var),
+            virtual_env: Some(active_venv.to_string_lossy().into_owned()),
+            home_dir: Some(home.clone()),
+            temp_dir: Some(temp.clone()),
+            cwd: None,
+            saved: Some(LocalServerProgram::wlk(
+                saved_wlk.to_string_lossy().into_owned(),
+            )),
+        };
+
+        let report = discover_local_server_with(&base_inputs);
+        let sources: Vec<CandidateSource> = report
+            .candidates
+            .iter()
+            .map(|candidate| candidate.source.clone())
+            .collect();
+        assert_eq!(sources[0], CandidateSource::SavedSetting);
+        assert_eq!(report.candidates[0].resolved_executable, saved_wlk);
+        assert!(sources.contains(&CandidateSource::PathVar));
+        assert!(sources.contains(&CandidateSource::VirtualEnv));
+        assert!(sources.iter().any(|source| matches!(
+            source,
+            CandidateSource::VenvLocation(location) if location == &temp_venv
+        )));
+        assert!(sources.iter().any(|source| matches!(
+            source,
+            CandidateSource::VenvLocation(location) if location == &home_venv
+        )));
+        assert_eq!(report.best().unwrap().source, CandidateSource::SavedSetting);
+        assert_eq!(
+            report.select().unwrap().unwrap().source,
+            CandidateSource::SavedSetting
+        );
+
+        let with_bin = DiscoveryInputs {
+            wlk_bin: Some(override_wlk.to_string_lossy().into_owned()),
+            wlk_python: Some(override_python.to_string_lossy().into_owned()),
+            ..base_inputs
+        };
+        let report = discover_local_server_with(&with_bin);
+        assert_eq!(
+            report.candidates[0].source,
+            CandidateSource::EnvOverride(WLK_BIN_ENV)
+        );
+        assert_eq!(report.candidates[0].resolved_executable, override_wlk);
+        assert_eq!(
+            report.candidates[0].program,
+            LocalServerProgram::wlk(override_wlk.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            report.candidates[1].source,
+            CandidateSource::EnvOverride(WLK_PYTHON_ENV)
+        );
+        assert_eq!(
+            report.candidates[1].program,
+            LocalServerProgram::python(
+                override_python.to_string_lossy().into_owned(),
+                vec!["-m".into(), "whisperlivekit".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn discovery_rejects_invalid_overrides_and_saved_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin_dir = root.join("bin");
+        let path_wlk = bin_dir.join(wlk_exe_name());
+        write_fake_executable(&path_wlk);
+        let path_var = env::join_paths([&bin_dir])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let missing = root.join("missing").join("wlk");
+        let directory = root.join("a-directory");
+        fs::create_dir_all(&directory).unwrap();
+
+        let inputs = DiscoveryInputs {
+            wlk_bin: Some(missing.to_string_lossy().into_owned()),
+            path_var: Some(path_var.clone()),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        assert_eq!(report.best().unwrap().source, CandidateSource::PathVar);
+        let rejected = report
+            .rejected
+            .iter()
+            .find(|candidate| candidate.source == CandidateSource::EnvOverride(WLK_BIN_ENV))
+            .unwrap();
+        assert!(rejected.explicit_override);
+        assert!(
+            rejected.reason.contains("does not exist"),
+            "{}",
+            rejected.reason
+        );
+        let error = report.select().unwrap_err();
+        assert!(error.contains("WLK_BIN"), "{error}");
+
+        let inputs = DiscoveryInputs {
+            wlk_bin: Some(directory.to_string_lossy().into_owned()),
+            path_var: Some(path_var.clone()),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        let rejected = report.rejected.first().unwrap();
+        assert!(
+            rejected.reason.contains("not a file"),
+            "{}",
+            rejected.reason
+        );
+
+        let inputs = DiscoveryInputs {
+            wlk_python: Some(missing.to_string_lossy().into_owned()),
+            path_var: Some(path_var.clone()),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        let error = report.select().unwrap_err();
+        assert!(error.contains("WLK_PYTHON"), "{error}");
+
+        let inputs = DiscoveryInputs {
+            path_var: Some(path_var.clone()),
+            saved: Some(LocalServerProgram::wlk(
+                missing.to_string_lossy().into_owned(),
+            )),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        assert_eq!(report.best().unwrap().source, CandidateSource::PathVar);
+        assert!(report.rejected.iter().any(|candidate| {
+            candidate.source == CandidateSource::SavedSetting && !candidate.explicit_override
+        }));
+        assert!(report.select().unwrap().is_some());
+
+        let python = root.join("python");
+        write_fake_executable(&python);
+        let inputs = DiscoveryInputs {
+            saved: Some(LocalServerProgram::python(
+                python.to_string_lossy().into_owned(),
+                Vec::new(),
+            )),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        assert!(
+            report
+                .rejected
+                .iter()
+                .any(|candidate| candidate.reason.contains("at least one argument"))
+        );
+
+        // Same executable via saved setting and PATH is reported once (saved setting wins).
+        let inputs = DiscoveryInputs {
+            path_var: Some(path_var),
+            saved: Some(LocalServerProgram::wlk(
+                path_wlk.to_string_lossy().into_owned(),
+            )),
+            ..DiscoveryInputs::default()
+        };
+        let report = discover_local_server_with(&inputs);
+        let matches = report
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.resolved_executable == path_wlk)
+            .count();
+        assert_eq!(matches, 1);
+        assert_eq!(report.candidates[0].source, CandidateSource::SavedSetting);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let not_executable = root.join("not-executable");
+            fs::write(&not_executable, b"text").unwrap();
+            let mut permissions = fs::metadata(&not_executable).unwrap().permissions();
+            permissions.set_mode(0o644);
+            fs::set_permissions(&not_executable, permissions).unwrap();
+            let inputs = DiscoveryInputs {
+                wlk_bin: Some(not_executable.to_string_lossy().into_owned()),
+                ..DiscoveryInputs::default()
+            };
+            let report = discover_local_server_with(&inputs);
+            let rejected = report.rejected.first().unwrap();
+            assert!(
+                rejected.reason.contains("not executable"),
+                "{}",
+                rejected.reason
+            );
+        }
+    }
+
+    #[test]
+    fn default_log_dir_is_under_config_deskdive_opencode_logs() {
+        let home = Path::new("/home/example");
+        assert_eq!(
+            default_log_dir_for(Some(home)),
+            home.join(".config").join("deskdive-opencode").join("logs")
+        );
+        let manager =
+            LocalServerManager::new(LocalServerSettings::default()).with_log_dir(home.join("logs"));
+        assert_eq!(
+            manager.log_path(),
+            home.join("logs").join(LOCAL_SERVER_LOG_FILE)
+        );
+        assert_eq!(manager.state(), &LocalServerState::Stopped);
+    }
+
+    // -- Health check tests ------------------------------------------------
+
+    #[test]
+    fn health_probe_parses_healthy_unhealthy_and_error_responses() {
+        let healthy =
+            TestHealthServer::start(r#"{"status":"ok","backend":"faster-whisper","ready":true}"#);
+        let report = check_health(healthy.url(), Duration::from_secs(1)).unwrap();
+        assert!(report.is_healthy());
+        assert_eq!(report.http_status, 200);
+        assert_eq!(report.status.as_deref(), Some("ok"));
+        assert_eq!(report.ready, Some(true));
+        assert_eq!(report.backend.as_deref(), Some("faster-whisper"));
+        assert!(
+            report.describe().starts_with("healthy ("),
+            "{}",
+            report.describe()
+        );
+        drop(healthy);
+
+        let not_ready =
+            TestHealthServer::start(r#"{"status":"ok","backend":"faster-whisper","ready":false}"#);
+        let report = check_health(not_ready.url(), Duration::from_secs(1)).unwrap();
+        assert!(!report.is_healthy());
+        assert_eq!(report.ready, Some(false));
+        assert!(report.describe().contains("ready=false"));
+        drop(not_ready);
+
+        let failing = TestHealthServer::start_status(
+            r#"{"status":"error","error":"model failed to load"}"#,
+            "503 Service Unavailable",
+        );
+        let report = check_health(failing.url(), Duration::from_secs(1)).unwrap();
+        assert!(!report.is_healthy());
+        assert_eq!(report.http_status, 503);
+        assert_eq!(report.status.as_deref(), Some("error"));
+        assert_eq!(report.detail.as_deref(), Some("model failed to load"));
+        drop(failing);
+
+        let invalid_json = TestHealthServer::start("<html>not json</html>");
+        let report = check_health(invalid_json.url(), Duration::from_secs(1)).unwrap();
+        assert!(!report.is_healthy());
+        assert_eq!(report.http_status, 200);
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not valid JSON")
+        );
+        drop(invalid_json);
+
+        let parsed = parse_health_report(200, r#"{"status":"ok"}"#);
+        assert!(!parsed.is_healthy());
+        assert_eq!(parsed.ready, None);
+        let parsed = parse_health_report(200, r#"{"ready":true}"#);
+        assert!(!parsed.is_healthy());
+        assert_eq!(parsed.status, None);
+    }
+
+    #[test]
+    fn health_probe_is_bounded_and_reports_transport_errors() {
+        let hanging = TestHealthServer::hanging();
+        let started = Instant::now();
+        let result = check_health(hanging.url(), Duration::from_millis(120));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "hanging probe should fail");
+        assert!(elapsed >= Duration::from_millis(80), "elapsed {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe was not bounded: {elapsed:?}"
+        );
+        drop(hanging);
+
+        let port = reserve_free_port();
+        let url = format!("http://127.0.0.1:{port}/health");
+        let result = check_health(&url, Duration::from_millis(200));
+        assert!(result.is_err(), "closed port should be a transport error");
+    }
+
+    // -- Managed lifecycle tests -------------------------------------------
+
+    #[test]
+    fn start_reuses_healthy_external_server_and_never_stops_it() {
+        let server =
+            TestHealthServer::start(r#"{"status":"ok","backend":"faster-whisper","ready":true}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-spawned");
+        let settings = LocalServerSettings {
+            program: LocalServerProgram::wlk(missing.to_string_lossy().into_owned()),
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            ..LocalServerSettings::default()
+        };
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(dir.path().join("logs"))
+            .with_timing(fast_timing(Duration::from_secs(2)));
+
+        let state = manager.start().unwrap();
+        assert_eq!(
+            state,
+            LocalServerState::Running {
+                ownership: ServerOwnership::External,
+                pid: None,
+                log_path: None,
+                health: Some(check_health(server.url(), Duration::from_secs(1)).unwrap()),
+            }
+        );
+        assert!(state.is_healthy());
+        assert!(!state.is_managed());
+        assert_eq!(state.label(), "Running (external)");
+        assert!(!manager.log_path().exists());
+
+        let after_stop = manager.stop().unwrap();
+        assert!(
+            matches!(
+                after_stop,
+                LocalServerState::Running {
+                    ownership: ServerOwnership::External,
+                    ..
+                }
+            ),
+            "external server state should remain running: {after_stop:?}"
+        );
+        drop(manager);
+        assert!(
+            check_health(server.url(), Duration::from_secs(1))
+                .unwrap()
+                .is_healthy()
+        );
+    }
+
+    #[test]
+    fn start_refuses_unhealthy_external_server_without_spawning() {
+        let server =
+            TestHealthServer::start(r#"{"status":"ok","backend":"faster-whisper","ready":false}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-spawned");
+        let settings = LocalServerSettings {
+            program: LocalServerProgram::wlk(missing.to_string_lossy().into_owned()),
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            ..LocalServerSettings::default()
+        };
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(dir.path().join("logs"))
+            .with_timing(fast_timing(Duration::from_secs(1)));
+
+        let error = manager.start().unwrap_err();
+        assert!(error.contains("not healthy"), "{error}");
+        assert!(error.contains("ready=false"), "{error}");
+        assert!(matches!(
+            manager.state(),
+            LocalServerState::Running {
+                ownership: ServerOwnership::External,
+                ..
+            }
+        ));
+        let after_stop = manager.stop().unwrap();
+        assert!(matches!(
+            after_stop,
+            LocalServerState::Running {
+                ownership: ServerOwnership::External,
+                ..
+            }
+        ));
+        drop(manager);
+        assert!(check_health(server.url(), Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn managed_start_stop_captures_log_applies_env_and_kills_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_fake_wlk_wrapper(dir.path());
+        let port = reserve_free_port();
+        let log_dir = dir.path().join("logs");
+        let child_pid_file = dir.path().join("child.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let mut settings = fake_settings(&wrapper, port, "healthy-with-grandchild");
+        settings
+            .env
+            .insert("CUDA_VISIBLE_DEVICES".into(), "-1".into());
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_PID_FILE".into(),
+            child_pid_file.to_string_lossy().into_owned(),
+        );
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_GRANDCHILD_PID_FILE".into(),
+            grandchild_pid_file.to_string_lossy().into_owned(),
+        );
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_secs(10)));
+
+        let state = manager.start().unwrap();
+        let root_pid = state.pid().expect("managed pid");
+        assert!(
+            matches!(
+                state,
+                LocalServerState::Running {
+                    ownership: ServerOwnership::Managed,
+                    log_path: Some(_),
+                    health: Some(_),
+                    ..
+                }
+            ),
+            "unexpected state: {state:?}"
+        );
+        assert!(state.is_managed());
+        assert!(state.is_healthy());
+        assert_eq!(state.label(), "Running (managed)");
+        assert_eq!(
+            state.log_path(),
+            Some(log_dir.join(LOCAL_SERVER_LOG_FILE).as_path())
+        );
+
+        let log = fs::read_to_string(log_dir.join(LOCAL_SERVER_LOG_FILE)).unwrap();
+        assert!(
+            log.contains("fake wlk listening"),
+            "log missing marker: {log}"
+        );
+        assert!(
+            log.contains("CUDA_VISIBLE_DEVICES=-1"),
+            "extra env was not applied: {log}"
+        );
+
+        let child_pid = read_pid_file(&child_pid_file);
+        let grandchild_pid = read_pid_file(&grandchild_pid_file);
+        assert!(process_is_alive(child_pid), "fake child should be running");
+        assert!(
+            process_is_alive(grandchild_pid),
+            "fake grandchild should be running"
+        );
+
+        let stopped = manager.stop().unwrap();
+        assert_eq!(stopped, LocalServerState::Stopped);
+        assert_process_dead(root_pid, "root wrapper");
+        assert_process_dead(child_pid, "fake child");
+        assert_process_dead(grandchild_pid, "fake grandchild");
+        assert_eq!(manager.stop().unwrap(), LocalServerState::Stopped);
+    }
+
+    #[test]
+    fn start_fails_on_early_exit_and_reports_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_fake_wlk_wrapper(dir.path());
+        let port = reserve_free_port();
+        let log_dir = dir.path().join("logs");
+        let child_pid_file = dir.path().join("child.pid");
+        let mut settings = fake_settings(&wrapper, port, "exit");
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_PID_FILE".into(),
+            child_pid_file.to_string_lossy().into_owned(),
+        );
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_secs(5)));
+
+        let started = Instant::now();
+        let error = manager.start().unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "early exit should fail before startup timeout"
+        );
+        assert!(error.contains("exited before becoming healthy"), "{error}");
+        assert!(error.contains("intentional startup failure"), "{error}");
+        let log_path = log_dir.join(LOCAL_SERVER_LOG_FILE);
+        assert_eq!(
+            manager.state(),
+            &LocalServerState::Failed {
+                message: error.clone(),
+                log_path: Some(log_path),
+            }
+        );
+        assert!(
+            manager
+                .state()
+                .detail()
+                .contains("intentional startup failure")
+        );
+        let child_pid = read_pid_file(&child_pid_file);
+        assert_process_dead(child_pid, "early-exit child");
+        assert_eq!(manager.stop().unwrap(), LocalServerState::Stopped);
+    }
+
+    #[test]
+    fn start_fails_for_missing_binary_with_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist").join("wlk");
+        let settings = LocalServerSettings {
+            program: LocalServerProgram::wlk(missing.to_string_lossy().into_owned()),
+            host: "127.0.0.1".into(),
+            port: reserve_free_port(),
+            ..LocalServerSettings::default()
+        };
+        let log_dir = dir.path().join("logs");
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_secs(1)));
+
+        let error = manager.start().unwrap_err();
+        assert!(error.contains("program not found"), "{error}");
+        assert!(
+            error.contains(&missing.to_string_lossy().to_string()),
+            "{error}"
+        );
+        assert_eq!(
+            manager.state(),
+            &LocalServerState::Failed {
+                message: error.clone(),
+                log_path: Some(log_dir.join(LOCAL_SERVER_LOG_FILE)),
+            }
+        );
+        assert_eq!(manager.stop().unwrap(), LocalServerState::Stopped);
+    }
+
+    #[test]
+    fn start_times_out_hanging_child_stops_it_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_fake_wlk_wrapper(dir.path());
+        let port = reserve_free_port();
+        let log_dir = dir.path().join("logs");
+        let child_pid_file = dir.path().join("child.pid");
+        let mut settings = fake_settings(&wrapper, port, "hang");
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_PID_FILE".into(),
+            child_pid_file.to_string_lossy().into_owned(),
+        );
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_millis(400)));
+
+        let started = Instant::now();
+        let error = manager.start().unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "timed out too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout was not bounded: {elapsed:?}"
+        );
+        assert!(error.contains("did not become healthy"), "{error}");
+        assert!(error.contains("fake wlk hanging"), "{error}");
+        assert!(matches!(
+            manager.state(),
+            LocalServerState::Failed {
+                log_path: Some(path),
+                ..
+            } if path == &log_dir.join(LOCAL_SERVER_LOG_FILE)
+        ));
+        let child_pid = read_pid_file(&child_pid_file);
+        assert_process_dead(child_pid, "timed-out child");
+        assert_eq!(manager.stop().unwrap(), LocalServerState::Stopped);
+    }
+
+    #[test]
+    fn drop_stops_managed_child_and_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_fake_wlk_wrapper(dir.path());
+        let port = reserve_free_port();
+        let log_dir = dir.path().join("logs");
+        let child_pid_file = dir.path().join("child.pid");
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let mut settings = fake_settings(&wrapper, port, "healthy-with-grandchild");
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_PID_FILE".into(),
+            child_pid_file.to_string_lossy().into_owned(),
+        );
+        settings.env.insert(
+            "DESKDIVE_FAKE_WLK_GRANDCHILD_PID_FILE".into(),
+            grandchild_pid_file.to_string_lossy().into_owned(),
+        );
+        let mut manager = LocalServerManager::new(settings)
+            .with_log_dir(&log_dir)
+            .with_timing(fast_timing(Duration::from_secs(10)));
+
+        let state = manager.start().unwrap();
+        let root_pid = state.pid().expect("managed pid");
+        let child_pid = read_pid_file(&child_pid_file);
+        let grandchild_pid = read_pid_file(&grandchild_pid_file);
+        assert!(process_is_alive(child_pid));
+        assert!(process_is_alive(grandchild_pid));
+
+        drop(manager);
+        assert_process_dead(root_pid, "dropped root wrapper");
+        assert_process_dead(child_pid, "dropped fake child");
+        assert_process_dead(grandchild_pid, "dropped fake grandchild");
     }
 }

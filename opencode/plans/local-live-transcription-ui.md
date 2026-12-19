@@ -51,6 +51,7 @@ _Empty._ All material owner choices were resolved before drafting (see Decision 
 ## Coordination log
 
 - Block 1 — subagent — done — commit `feat(launcher): add local WLK server settings and command builder` — Verify `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check` green (CARGO_TARGET_DIR redirected to C: temp because D: was full)
+- Block 2 — subagent — done — commit `feat(launcher): add WLK discovery, health checks, and managed server lifecycle` — Verify green; no leftover test/WLK processes
 
 ## Shape reference
 
@@ -80,7 +81,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 
 #### Block 2: WLK discovery, health check, and managed process lifecycle
 
-**Status:** pending
+**Status:** completed
 **Delegate:** subagent
 **Scope:** Implement the runtime part of `local_server`: discover candidate WLK installations (env overrides such as `WLK_BIN`/`WLK_PYTHON`, `wlk` on PATH, common venv locations, plus saved path) and validate them; perform a bounded HTTP health check against the health URL using `ureq`; spawn WLK with stdout/stderr captured to a log file under `~/.config/deskdive-opencode/logs/`; wait for health with a timeout while detecting early child exit; track ownership; stop a managed child (including child tree on Windows) and never stop an externally started healthy server. Support optional extra env vars (e.g. `CUDA_VISIBLE_DEVICES=-1`). Expose a status/state API suitable for the UI and save orchestrator, with a `Drop`/explicit stop path so the launcher does not leave orphans.
 **Process:** none — one-off
@@ -96,7 +97,7 @@ This fork has no `docs/project-shape.md`; the shape reference is the fork policy
 **Verify:** `cd opencode/launcher && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --all -- --check`; confirm tests leave no child processes behind.
 **Shape:** preserves the `opencode/HANDOVER.md` fork policy (additive under `opencode/`, no upstream edits).
 **Records:** none — fork has no record system; operational details go in `opencode/README.md` in Block 5.
-**Commit:** `conventional-commit` — fill with the commit subject.
+**Commit:** `feat(launcher): add WLK discovery, health checks, and managed server lifecycle`
 
 #### Block 3: Launcher UI for the local live transcription server
 
